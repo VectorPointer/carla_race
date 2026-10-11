@@ -4,3 +4,12 @@ __pycache__/
 .venv/
 *.log
 out/
+
+# Generated CARLA build artifacts
+PythonAPI/carla/**/dist/
+PythonAPI/carla\ \(copy\ 1\)/**/dist/
+PythonAPI/examples/_out/
+*.so
+*.egg
+*.whl
+*.tga
