@@ -5,11 +5,15 @@
   (dv/dt = v dv/ds) plus a proportional correction. Target = min(profile, safe speed).
 - Physics: braking, acceleration, top speed and max steering come from VehiclePhysicsControl
   (physics.py); lateral grip is adapted online by raising a_lat until the car slides ~beta_max,
-  and the real braking is measured and corrected. The speed profile is recomputed when the
-  estimates change.
+  and the real braking is measured (net of the slope) and corrected. The speed profile is
+  recomputed when the estimates change.
+- Perception: obstacles come only from a roof LiDAR (perception.py): detection on the point
+  cloud and tracking; the other actors are never queried from the simulator.
 - Avoidance: lateral offsets of the path are evaluated; obstacle positions are predicted
-  (constant velocity) and the conflict-free offset with the lowest cost is chosen.
+  (constant velocity, estimated by the tracker) and the conflict-free offset with the lowest cost is chosen.
   The safe speed guarantees stopping before the first conflict (ACC-like).
+- Recovery: if the car wants to move but does not (wedged, spun, blocked by a stopped car), it
+  reverses a few metres steering so the nose turns towards the free side, and drives on.
 """
 import json
 import math
@@ -18,6 +22,7 @@ from dataclasses import asdict, dataclass, fields
 import carla
 import numpy as np
 
+from carla_race.perception import Lidar
 from carla_race.physics import VehicleLimits
 
 
@@ -35,11 +40,12 @@ class Params:
     a_lat_min: float = 4.0
     a_lat_max: float = 25.0
     # longitudinal (max braking: from the physics model, corrected by online measurement)
-    brk_frac: float = 0.95      # fraction of max braking used in the profile
+    brk_frac: float = 1.0       # fraction of max braking used in the profile (at the limit)
     safe_frac: float = 1.0      # fraction of max braking assumed for obstacles (speed > safety)
     preview: float = 0.3        # s, pedal preview to compensate actuator lag
     kp_thr: float = 0.6         # 1/(m/s), throttle gain
     kp_brk: float = 0.3         # 1/(m/s), brake correction gain
+    ff_band: float = 1.5        # m/s, the profile's braking feedforward only acts this close to it
     # lateral
     la0: float = 3.0            # m, minimum pure pursuit look-ahead
     la_k: float = 0.30          # s, extra look-ahead per m/s
@@ -53,6 +59,13 @@ class Params:
     margin: float = 0.35        # m, extra lateral clearance to obstacles
     lat_rate: float = 3.0       # m/s, max rate of change of the lateral offset
     offsets: tuple = (0.0, -0.8, 0.8, -1.6, 1.6, -2.4, 2.4, -3.2, 3.2, -4.4, 4.4, -6.0, 6.0)
+    # recovery when stuck (wedged against a barrier, spun against a wall, nose-to-tail)
+    stuck_v: float = 0.8        # m/s, below this the car is not moving
+    stuck_time: float = 1.5     # s not moving while it wants to go before reversing
+    stuck_time_blocked: float = 3.0  # s, same when it is waiting behind an obstacle (it may move)
+    rev_dist: float = 4.0       # m, max reverse distance (no rear sensor: short and slow)
+    rev_time: float = 3.0       # s, max reverse time
+    rev_throttle: float = 0.5
 
     def save(self, fname):
         with open(fname, "w") as f:
@@ -69,8 +82,9 @@ class Params:
 
 
 class Driver:
-    def __init__(self, world, vehicle, path, params=None):
+    def __init__(self, world, vehicle, path, params=None, dt=0.05):
         self.world, self.map, self.car, self.path = world, world.get_map(), vehicle, path
+        self.lidar = Lidar(world, vehicle, path, dt)
         self.p = params or Params()
         self.lim = VehicleLimits(vehicle)
         self.max_steer = self.lim.max_steer
@@ -78,10 +92,13 @@ class Driver:
         front = np.mean([[x.position.x, x.position.y] for x in w[:2]], axis=0) / 100.0
         rear = np.mean([[x.position.x, x.position.y] for x in w[2:]], axis=0) / 100.0
         self.L = float(np.hypot(*(front - rear)))
+        tr = vehicle.get_transform()
+        fwd = np.array([math.cos(math.radians(tr.rotation.yaw)), math.sin(math.radians(tr.rotation.yaw))])
+        # distance from the actor origin back to the rear axle (kinematic sideslip in turns)
+        self.lr = float(np.clip((np.array([tr.location.x, tr.location.y]) - rear) @ fwd, 0.0, self.L))
         bb = vehicle.bounding_box
         self.half_w, self.half_l = bb.extent.y, bb.extent.x
         # start: the car may not be on the line (e.g. grid slot in another lane)
-        tr = vehicle.get_transform()
         self.idx = path.nearest(tr.location.x, tr.location.y, 0, window=300)
         yaw = path.yaw[self.idx]
         e = (-math.sin(yaw) * (tr.location.x - path.xy[self.idx, 0])
@@ -91,8 +108,12 @@ class Driver:
         self.steer = self.throttle = self.brake = 0.0
         self.dbg = {}
         self.plan_ii, self.plan_pts = np.arange(0), np.zeros((0, 2))
+        self.seen, self.sense_radius, self.threats, self.avoided = [], 0.0, set(), set()
+        self.pose = (tr.location.x, tr.location.y, tr.location.z, math.radians(tr.rotation.yaw))
         self.a_lat, self.brake_decel = self.p.a_lat, self.lim.brake_decel
         self.t = self.t_replan = 0.0
+        self.stuck_t = self.free_t = 0.0
+        self.rev, self.rev_tries = None, 0  # active reverse manoeuvre, consecutive attempts
         self._replan()
 
     def _replan(self):
@@ -102,31 +123,29 @@ class Driver:
                                        p.brk_frac * self.brake_decel)
         self.plan_lat, self.plan_brk = self.a_lat, self.brake_decel
         self.t_replan = self.t
+        self.n_replan = getattr(self, "n_replan", -1) + 1
 
     # ---------- perception ----------
-    def _obstacles(self, ego_xy, ego_yaw, radius):
-        """Obstacles near the car as (centre, yaw, extent, velocity, ahead).
+    def _obstacles(self, frame, radius):
+        """Obstacles perceived by the LiDAR as (centre, yaw, extent, velocity, ahead).
 
+        Order along the route comes from the road frame of the detections: measuring progress on
+        the route makes it antisymmetric between two cars, so they cannot both yield and deadlock.
         Anything fully behind is ignored (avoiding a rear-end is the follower's job). Obstacles
         alongside are kept only for path choice (do not steer into them) and never make us brake.
         """
-        obs = []
-        fx, fy = math.cos(ego_yaw), math.sin(ego_yaw)
-        for a in self.world.get_actors():
-            if a.id == self.car.id or not a.type_id.startswith(("vehicle.", "walker.", "static.prop")):
+        s_ego = self.path.s[self.idx]
+        obs, seen = [], []
+        for t in self.lidar.update(frame, self.idx):
+            s_lo, s_hi = t["s"]
+            if s_hi < s_ego - self.half_l or s_lo > s_ego + radius:
                 continue
-            t = a.get_transform()
-            dx, dy = t.location.x - ego_xy[0], t.location.y - ego_xy[1]
-            if math.hypot(dx, dy) > radius:
-                continue
-            bb, v = a.bounding_box, a.get_velocity()
-            along = dx * fx + dy * fy  # longitudinal position in the ego frame
-            if along + bb.extent.x < -self.half_l:
-                continue
-            c = t.transform(bb.location)
-            obs.append((np.array([c.x, c.y]), math.radians(t.rotation.yaw),
-                        np.array([bb.extent.x, bb.extent.y]), np.array([v.x, v.y]),
-                        along - bb.extent.x > self.half_l))
+            ahead = s_lo - s_ego > self.half_l
+            obs.append((t["xy"], t["yaw"], t["ext"], t["v"], ahead))
+            z0, top = t["z"]
+            seen.append(dict(id=t["id"], c=(t["xy"][0], t["xy"][1], z0 + 0.5 * top), yaw=t["yaw"],
+                             ext=(t["ext"][0], t["ext"][1], 0.5 * top), v=tuple(t["v"]), ahead=ahead))
+        self.seen, self.sense_radius = seen, min(radius, self.lidar.cfg.range)  # for visualization
         return obs
 
     # ---------- evaluation of a candidate offset ----------
@@ -134,7 +153,7 @@ class Driver:
         p = self.p
         path = self.path
         d = (ii - ii[0]) * path.ds
-        blend = np.clip(d / (14.0 + 1.8 * v), 0, 1)
+        blend = np.clip(d / (5.0 + 2.0 * v), 0, 1)  # short blend at low speed to escape when blocked
         blend = blend * blend * (3 - 2 * blend)
         off = self.offset + (off_tar - self.offset) * blend
         off = np.clip(off, path.rel_lo[ii], path.rel_hi[ii])  # stay on the road
@@ -144,11 +163,11 @@ class Driver:
         t = np.concatenate([[0.0], np.cumsum(path.ds / v_pred[:-1])])
         yaw = path.yaw[ii]
         r_ego = self.half_w + p.margin
-        cost, gap, v_lead, side = 0.0, np.inf, 0.0, False
+        cost, gap, v_lead, side, hits = 0.0, np.inf, 0.0, False, set()
         # circles along the front half of the car (rear contacts are the follower's problem)
         for sh in (0.0, 0.5 * self.half_l, self.half_l):
             cp = pts + sh * np.stack([np.cos(yaw), np.sin(yaw)], axis=1)
-            for c, oy, ext, ov, ahead in obs:
+            for k, (c, oy, ext, ov, ahead) in enumerate(obs):
                 pc = c[None, :] + t[:, None] * ov[None, :]
                 lx = (cp - pc)
                 co, si = math.cos(oy), math.sin(oy)
@@ -156,6 +175,8 @@ class Driver:
                 ay = np.maximum(np.abs(-lx[:, 0] * si + lx[:, 1] * co) - ext[1], 0)
                 dist = np.hypot(ax, ay)
                 bad = np.nonzero(dist < r_ego)[0]
+                if bad.size:
+                    hits.add(k)
                 if bad.size and not ahead:
                     side = True
                 elif bad.size and d[bad[0]] < gap:
@@ -167,21 +188,28 @@ class Driver:
             cost += 80.0
         if np.isfinite(gap):  # blocked ahead: prefer any free offset (overtake), else the longest gap
             cost += 60.0 + max(0.0, 100.0 - gap)
-        return cost, pts, gap, v_lead
+        return cost, pts, gap, v_lead, hits
 
     # ---------- adaptation to the physics engine ----------
-    def _adapt(self, v, beta, out, yaw, dt):
+    def _adapt(self, v, beta, wide, fwd3, dt):
+        """Grip and braking estimates. Only real sliding lowers the grip: running wide on the outside
+        of the curve and sideslip beyond the kinematic one (the actor origin is ahead of the rear
+        axle, so in a turn its velocity points inwards even without any tyre slip). The corner cut
+        of pure pursuit on the inside is a geometric error, not lost grip."""
         p = self.p
-        kap = abs(self.path.kappa[self.idx])
+        kap_s = self.path.kappa[self.idx]
+        kap = abs(kap_s)
+        beta = beta - math.atan(self.lr * kap_s)
         if kap > 0.008 and v > 8.0:  # cornering: search for the grip limit
-            if abs(beta) > p.beta_max or out > 0.3:
+            if abs(beta) > p.beta_max or wide > 0.3:
                 self.a_lat *= 1.0 - p.adapt_dn * dt
-            elif abs(beta) < 0.5 * p.beta_max and out < 0.05 and v > 0.93 * math.sqrt(self.a_lat / kap):
+            elif abs(beta) < 0.5 * p.beta_max and wide < 0.05 and v > 0.93 * math.sqrt(self.a_lat / kap):
                 self.a_lat *= 1.0 + p.adapt_up * dt
             self.a_lat = float(np.clip(self.a_lat, p.a_lat_min, p.a_lat_max))
         if self.brake > 0.8 and self.throttle == 0.0 and v > 5.0:  # measured real braking
             acc = self.car.get_acceleration()
-            a_meas = -(acc.x * math.cos(yaw) + acc.y * math.sin(yaw)) / self.brake
+            # remove gravity along the slope (downhill it hides braking, uphill it adds to it)
+            a_meas = (-(acc.x * fwd3.x + acc.y * fwd3.y + acc.z * fwd3.z) - 9.81 * fwd3.z) / self.brake
             if 0.5 * self.lim.brake_decel < a_meas < 3.0 * self.lim.brake_decel:
                 self.brake_decel = 0.97 * self.brake_decel + 0.03 * a_meas
         changed = (abs(self.a_lat / self.plan_lat - 1) > 0.03
@@ -189,11 +217,79 @@ class Driver:
         if changed and self.t - self.t_replan > 1.0:
             self._replan()
 
+    # ---------- recovery when stuck ----------
+    def _recover(self, x, y, v, v_t, gap, alpha, e, dt, done):
+        """Reverse manoeuvre when the car wants to move but does not; None = normal driving.
+
+        While reversing, the steering turns the nose the opposite way, so steering away from the
+        target makes the car face it when it drives forward again. There is no rear sensor: the
+        manoeuvre is short, slow, and ends as soon as the car stops moving backwards."""
+        p = self.p
+        if v > 3.0:
+            self.free_t += dt
+            if self.free_t > 2.0:
+                self.rev_tries = 0
+        else:
+            self.free_t = 0.0
+        if self.rev is None:
+            blocked = np.isfinite(gap) and gap < p.d_min + 1.0
+            wants = v_t > 1.5 or blocked
+            self.stuck_t = self.stuck_t + dt if (v < p.stuck_v and wants and not done) else 0.0
+            if self.stuck_t < (p.stuck_time_blocked if blocked else p.stuck_time):
+                return None
+            # nose must turn towards the target point; if it is straight ahead (blocked by something
+            # in front), towards the side of the chosen offset; alternate when a try did not help
+            turn = alpha if abs(alpha) > 0.15 else (self.target - e)
+            side = 1.0 if turn >= 0 else -1.0
+            if self.rev_tries % 2 == 1:
+                side = -side
+            self.rev_tries += 1
+            self.rev = dict(t0=self.t, xy=(x, y), steer=-side)
+            self.integral, self.stuck_t = 0.0, 0.0
+        r = self.rev
+        el = self.t - r["t0"]
+        moved = math.hypot(x - r["xy"][0], y - r["xy"][1])
+        if moved > p.rev_dist or el > p.rev_time or (el > 1.0 and v < 0.3):
+            self.rev = None
+            self.steer, self.throttle, self.brake = -r["steer"], 0.0, 0.0  # leave with the opposite lock
+            return None
+        self.steer, self.throttle, self.brake = r["steer"], p.rev_throttle, 0.0
+        return carla.VehicleControl(throttle=p.rev_throttle, steer=r["steer"], reverse=True)
+
+    # ---------- manual driving ----------
+    def perceive(self, frame):
+        """Localization and sensors only, while a human drives: keeps the tracks and the view alive."""
+        tr, vel = self.car.get_transform(), self.car.get_velocity()
+        x, y = tr.location.x, tr.location.y
+        self.pose = (x, y, tr.location.z, math.radians(tr.rotation.yaw))
+        self.idx = self.path.nearest(x, y, max(self.idx - 290, 0), window=600)  # it may drive anywhere
+        self._obstacles(frame, 150.0)
+        self.threats, self.avoided = set(), set()
+        self.plan_ii, self.plan_pts = np.arange(0), np.zeros((0, 2))
+        self.dbg = dict(v=math.hypot(vel.x, vel.y), v_t=0.0, gap=np.inf, v_lead=0.0, off=self.offset,
+                        target=self.target, idx=self.idx, out=0.0, beta=0.0, a_lat=self.a_lat,
+                        brk=self.brake_decel, mode="manual")
+        return self.idx >= len(self.path) - 3
+
+    def resume(self, ctl):
+        """Take over again from the manual control `ctl`, starting from where the car is now."""
+        x, y, _, _ = self.pose
+        i = self.idx
+        e = -math.sin(self.path.yaw[i]) * (x - self.path.xy[i, 0]) + math.cos(self.path.yaw[i]) * (y - self.path.xy[i, 1])
+        self.offset = self.target = float(np.clip(e, self.path.rel_lo[i], self.path.rel_hi[i]))
+        self.steer, self.throttle, self.brake = ctl.steer, ctl.throttle, ctl.brake
+        self.integral, self.stuck_t, self.rev, self.rev_tries = 0.0, 0.0, None, 0
+
     # ---------- control step ----------
-    def step(self, dt):
+    def destroy(self):
+        self.lidar.destroy()
+
+    def step(self, dt, frame=None):
+        """One control step; `frame` (from world.tick()) synchronizes the sensor data."""
         p, path = self.p, self.path
         tr, vel = self.car.get_transform(), self.car.get_velocity()
         x, y, yaw = tr.location.x, tr.location.y, math.radians(tr.rotation.yaw)
+        self.pose = (x, y, tr.location.z, yaw)
         v = math.hypot(vel.x, vel.y)
         self.t += dt
         self.idx = path.nearest(x, y, self.idx)
@@ -205,15 +301,20 @@ class Driver:
         if len(ii) < 3:
             return carla.VehicleControl(brake=1.0, hand_brake=True), True
 
-        obs = self._obstacles((x, y), yaw, horizon + 20.0)
-        best = None
+        obs = self._obstacles(frame, horizon + 20.0)
+        best, line_hits = None, set()
         for o in p.offsets:
             res = self._candidate(ii, o, v, obs)
+            if o == 0.0:
+                line_hits = res[4]
             if res and (best is None or res[0] < best[1][0]):
                 best = (o, res)
         if best is None:  # no valid offset: brake on the path
-            best = (0.0, (0.0, path.xy[ii], 0.0, 0.0))
-        self.target, (_, pts, gap, v_lead) = best
+            best = (0.0, (0.0, path.xy[ii], 0.0, 0.0, set()))
+        self.target, (_, pts, gap, v_lead, hits) = best
+        # obstacles in conflict with the chosen trajectory / with the racing line (for visualization)
+        self.threats = {self.seen[k]["id"] for k in hits}
+        self.avoided = {self.seen[k]["id"] for k in line_hits} - self.threats
         self.plan_ii, self.plan_pts = ii, pts  # chosen local trajectory (for visualization)
         step = p.lat_rate * dt
         self.offset += float(np.clip(self.target - self.offset, -step, step))
@@ -244,16 +345,26 @@ class Driver:
         e = (-math.sin(path.yaw[self.idx]) * (x - path.xy[self.idx, 0])
              + math.cos(path.yaw[self.idx]) * (y - path.xy[self.idx, 1]))
         out = max(e - path.rel_hi[self.idx], path.rel_lo[self.idx] - e, 0.0)  # m outside the safe band
-        self._adapt(v, beta, out, yaw, dt)
-        self.dbg = dict(v=v, v_t=v_t, gap=gap, off=self.offset, idx=self.idx, out=out,
-                        beta=beta, a_lat=self.a_lat, brk=self.brake_decel)
+        # outside of the curve: kappa > 0 turns right (positive offsets), so the outside is the left
+        wide = max(path.rel_lo[self.idx] - e, 0.0) if path.kappa[self.idx] > 0 else max(e - path.rel_hi[self.idx], 0.0)
+        self._adapt(v, beta, wide, tr.get_forward_vector(), dt)
+        self.dbg = dict(v=v, v_t=v_t, gap=gap, v_lead=v_lead, off=self.offset, target=self.target,
+                        idx=self.idx, out=out, beta=beta, a_lat=self.a_lat, brk=self.brake_decel,
+                        mode="reverse" if self.rev else "race")
+        ctl = self._recover(x, y, v, v_t, gap, alpha, e, dt, done=self.idx >= len(path) - 3)
+        self.dbg["mode"] = "reverse" if self.rev else "race"
+        if ctl is not None:
+            return ctl, False
 
         # feedforward: deceleration required by the profile slightly ahead (actuator lag)
         i0 = min(self.idx + int(v * p.preview / path.ds), len(path) - 2)
         a_ff = v * (self.v_ref[i0 + 1] - self.v_ref[i0]) / path.ds
         err = v_t - v
+        # the slope of the profile only says how to brake while riding on it: well below it (after a
+        # slow corner, a stop or the start) the car must accelerate, even inside a braking zone
+        on_profile = err < p.ff_band
         throttle = brake = 0.0
-        if a_ff > -0.5 and err > -0.5:
+        if err > -0.5 and (a_ff > -0.5 or not on_profile):
             self.integral = float(np.clip(self.integral + max(err, 0) * dt, 0, 5))
             throttle = float(np.clip(p.kp_thr * err + 0.08 * self.integral, 0, 1))
         else:

@@ -13,3 +13,11 @@ PythonAPI/examples/_out/
 *.egg
 *.whl
 *.tga
+
+# Race telemetry (scripts/race.py, scripts/bench.py); also if written with --telemetry elsewhere
+runs/
+cars.csv
+tracks.csv
+truth.csv
+events.jsonl
+path.npz

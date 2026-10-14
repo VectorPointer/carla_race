@@ -10,6 +10,7 @@ import os
 import sys
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 _AGENTS = os.path.join(os.path.dirname(__file__), "..", "..", "PythonAPI", "carla")
 if _AGENTS not in sys.path:
@@ -49,6 +50,13 @@ class Path:
         lo, hi = max(0, hint - 10), min(len(self), hint + window)
         d = np.hypot(self.xy[lo:hi, 0] - x, self.xy[lo:hi, 1] - y)
         return lo + int(np.argmin(d))
+
+    def nearest_many(self, pts, lo, hi):
+        """Closest path index of many points (N, 2) and whether it lies in the window [lo, hi)."""
+        if getattr(self, "_tree", None) is None:
+            self._tree = cKDTree(self.xy)
+        _, j = self._tree.query(pts)
+        return j, (j >= lo) & (j < hi)
 
     def profile(self, v_top, a_lat, a_acc, a_brk, v_end=0.0):
         """Maximum speed profile: v^2|k| <= a_lat, braking a_brk and acceleration a_acc,

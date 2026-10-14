@@ -54,7 +54,7 @@ class VehicleLimits:
         return np.maximum(np.interp(v, self._v, self._a), 0.0)
 
     def summary(self):
-        return (f"frenada {self.brake_decel:.1f} m/s^2, acel(0/20/40 m/s) "
+        return (f"braking {self.brake_decel:.1f} m/s^2, accel (0/20/40 m/s) "
                 f"{self.accel(0.0):.1f}/{self.accel(20.0):.1f}/{self.accel(40.0):.1f} m/s^2, "
-                f"punta {self.v_top * 3.6:.0f} km/h, giro máx {math.degrees(self.max_steer):.0f} deg "
+                f"top speed {self.v_top * 3.6:.0f} km/h, max steer {math.degrees(self.max_steer):.0f} deg "
                 f"(x{self.steer_factor(33.3):.2f} a 120 km/h)")
