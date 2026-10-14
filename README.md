@@ -15,6 +15,15 @@ source scripts/carla_env.sh
 python3 PythonAPI/examples/generate_traffic.py --number-of-vehicles 30 --number-of-walkers 10
 ```
 
+### Carrera autónoma
+```bash
+python3 scripts/race.py --length 5000 --racers 2            # 2 coches, ~5 km
+python3 scripts/race.py --traffic 30 --obstacles 5 --speed 2
+```
+Teclas en la ventana pygame: `C` cámara de CARLA libre/seguir, `TAB` cambiar de coche,
+`+`/`-` velocidad de simulación (x0.1 … x8, máx), `L` mostrar/ocultar trazadas,
+`P`/`ESPACIO` pausa, `ESC`/`Q` salir.
+
 La configuración se hace una vez por terminal. Después puedes ejecutar cualquier
 script Python del proyecto con `python3`, y el módulo `carla` estará disponible.
 

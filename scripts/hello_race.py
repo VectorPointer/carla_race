@@ -1,4 +1,4 @@
-"""Conecta, carga un mapa, genera un coche y lo sigue con la cámara del espectador."""
+"""Connect, load a map, spawn a car and follow it with the spectator camera."""
 import argparse
 import random
 import time

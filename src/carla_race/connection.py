@@ -2,7 +2,7 @@ import carla
 
 
 def connect(host="127.0.0.1", port=2000, timeout=20.0, map_name=None):
-    """Conecta con el servidor, opcionalmente carga un mapa y lo deja en modo asíncrono."""
+    """Connect to the server, optionally load a map, and leave it in asynchronous mode."""
     client = carla.Client(host, port)
     client.set_timeout(timeout)
     if map_name and not client.get_world().get_map().name.endswith(map_name):
