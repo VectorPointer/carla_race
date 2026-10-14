@@ -1,7 +1,7 @@
 future
 numpy; python_version < '3.0'
 numpy==1.18.4; python_version >= '3.0'
-pygame
+pygame==2.5.2
 matplotlib
-open3d
+open3d==0.17.0
 Pillow

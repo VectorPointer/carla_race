@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+
+exec "${CARLA_PYTHON:-/opt/liu/poky/2023r/python3.7_linux/bin/python3.7}" "$@"
