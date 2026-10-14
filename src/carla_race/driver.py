@@ -280,6 +280,24 @@ class Driver:
         self.steer, self.throttle, self.brake = ctl.steer, ctl.throttle, ctl.brake
         self.integral, self.stuck_t, self.rev, self.rev_tries = 0.0, 0.0, None, 0
 
+    def _lateral_delta(self, x, y, yaw, vel, v, pts):
+        """Return steering angle and sideslip for the selected local trajectory."""
+        p = self.p
+        l = float(np.clip(p.la0 + p.la_k * v, p.la0, p.la_max))
+        rel = pts - np.array([x, y])
+        dist = np.hypot(rel[:, 0], rel[:, 1])
+        k = int(np.argmax(dist >= l)) if np.any(dist >= l) else len(pts) - 1
+        alpha = math.atan2(rel[k, 1], rel[k, 0]) - yaw
+        alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
+        delta = math.atan2(2 * self.L * math.sin(alpha), max(dist[k], 1e-3))
+
+        beta = 0.0
+        if v > 4.0:
+            beta = (math.atan2(vel.y, vel.x) - yaw + math.pi) % (2 * math.pi) - math.pi
+            beta = float(np.clip(beta, -0.8, 0.8))
+            delta += p.k_slip * beta
+        return delta, beta, alpha
+
     # ---------- control step ----------
     def destroy(self):
         self.lidar.destroy()
@@ -319,20 +337,7 @@ class Driver:
         step = p.lat_rate * dt
         self.offset += float(np.clip(self.target - self.offset, -step, step))
 
-        # lateral: pure pursuit towards a point at distance l on the chosen path
-        l = float(np.clip(p.la0 + p.la_k * v, p.la0, p.la_max))
-        rel = pts - np.array([x, y])
-        dist = np.hypot(rel[:, 0], rel[:, 1])
-        k = int(np.argmax(dist >= l)) if np.any(dist >= l) else len(pts) - 1
-        alpha = math.atan2(rel[k, 1], rel[k, 0]) - yaw
-        alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
-        delta = math.atan2(2 * self.L * math.sin(alpha), max(dist[k], 1e-3))
-        # drift: if the car travels in a different direction than it points, counter-steer
-        beta = 0.0
-        if v > 4.0:
-            beta = (math.atan2(vel.y, vel.x) - yaw + math.pi) % (2 * math.pi) - math.pi
-            beta = float(np.clip(beta, -0.8, 0.8))
-            delta += p.k_slip * beta
+        delta, beta, alpha = self._lateral_delta(x, y, yaw, vel, v, pts)
         # the engine reduces max steering with speed (steering_curve)
         steer = float(np.clip(delta / (self.max_steer * self.lim.steer_factor(v)), -1, 1))
 
@@ -383,3 +388,42 @@ class Driver:
         if emergency:
             self.throttle = 0.0
         return carla.VehicleControl(throttle=self.throttle, steer=self.steer, brake=self.brake), done
+
+
+class StateFeedbackDriver(Driver):
+    """Shared race driver with state-feedback lateral steering."""
+
+    k_y = 0.18
+    k_psi = 1.2
+    k_beta = 0.8
+    k_r = 0.08
+    k_ff = 1.0
+
+    def _lateral_delta(self, x, y, yaw, vel, v, pts):
+        path = self.path
+        ref_x, ref_y = pts[0]
+        ref_yaw = path.yaw[self.idx]
+
+        lookahead = float(np.clip(self.p.la0 + self.p.la_k * v, self.p.la0, self.p.la_max))
+        rel = pts - np.array([x, y])
+        distances = np.hypot(rel[:, 0], rel[:, 1])
+        target_idx = int(np.argmax(distances >= lookahead)) if np.any(distances >= lookahead) else len(pts) - 1
+        alpha = math.atan2(rel[target_idx, 1], rel[target_idx, 0]) - yaw
+        alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
+
+        right_x, right_y = -math.sin(ref_yaw), math.cos(ref_yaw)
+        e_y = right_x * (x - ref_x) + right_y * (y - ref_y)
+        e_psi = (yaw - ref_yaw + math.pi) % (2 * math.pi) - math.pi
+
+        beta = 0.0
+        if v > 4.0:
+            beta = (math.atan2(vel.y, vel.x) - yaw + math.pi) % (2 * math.pi) - math.pi
+            beta = float(np.clip(beta, -0.8, 0.8))
+
+        yaw_rate = math.radians(self.car.get_angular_velocity().z)
+        delta = (self.k_ff * math.atan(self.L * path.kappa[self.idx])
+                 - self.k_y * e_y
+                 - self.k_psi * e_psi
+                 - self.k_beta * beta
+                 - self.k_r * yaw_rate)
+        return delta, beta, alpha

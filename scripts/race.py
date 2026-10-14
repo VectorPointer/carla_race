@@ -26,7 +26,7 @@ import carla
 import numpy as np
 import pygame
 from carla_race.connection import connect
-from carla_race.driver import Driver, Params
+from carla_race.driver import Driver, Params, StateFeedbackDriver
 from carla_race.planner import long_route, plan
 from carla_race.telemetry import Telemetry
 
@@ -35,6 +35,8 @@ SPEEDS = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, float("inf")]
 PARAMS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "params.json")
 RUNS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runs")
 CARS = ["vehicle.tesla.model3", "vehicle.ford.mustang", "vehicle.audi.tt", "vehicle.mercedes.coupe_2020"]
+# Replace entries with different Driver subclasses or compatible driver factories.
+DRIVER_CLASSES = [Driver, StateFeedbackDriver, Driver]
 
 
 def chase_camera(world, tr):
@@ -190,7 +192,7 @@ def draw_world_line(world, pts, color, thickness, life_time):
 
 
 class Racer:
-    def __init__(self, world, name, bp_id, spawn, path, params):
+    def __init__(self, world, name, bp_id, spawn, path, params, driver_cls=Driver):
         bpl = world.get_blueprint_library()
         bp = bpl.find(bp_id)
         if bp.has_attribute("color"):
@@ -200,6 +202,7 @@ class Racer:
         self.col = world.spawn_actor(bpl.find("sensor.other.collision"), carla.Transform(), attach_to=self.car)
         self.hits, self.col_events = [], []  # other actor types; (type, impulse N*s) for telemetry
         self.col.listen(self._on_collision)
+        self.driver_cls = driver_cls
         self.path, self.world, self.params = path, world, params
         self.drv, self.t_finish, self.vmax = None, None, 0.0
         self.manual = None  # carla.VehicleControl while a human drives, None = autonomous
@@ -210,8 +213,9 @@ class Racer:
         self.hits.append(e.other_actor.type_id)
         self.col_events.append((e.other_actor.type_id, math.sqrt(imp.x ** 2 + imp.y ** 2 + imp.z ** 2)))
 
-    def start(self):
-        self.drv = Driver(self.world, self.car, self.path, self.params)
+    def start(self, driver_cls=None):
+        driver_cls = driver_cls or self.driver_cls
+        self.drv = driver_cls(self.world, self.car, self.path, self.params)
 
     def set_manual(self, on):
         if on and self.manual is None:
@@ -402,7 +406,7 @@ def main():
     ap.add_argument("--map", default="Town04")
     ap.add_argument("--start", type=int, default=None, help="spawn point index of the start")
     ap.add_argument("--length", type=float, default=5000.0, help="minimum race length (m)")
-    ap.add_argument("--racers", type=int, default=2, help="number of autonomous racing cars")
+    ap.add_argument("--racers", type=int, default=3, help="number of autonomous racing cars")
     ap.add_argument("--traffic", type=int, default=0)
     ap.add_argument("--obstacles", type=int, default=6, help="number of barricades on the route")
     ap.add_argument("--params", default=PARAMS_FILE, help="parameter JSON file (driver.Params)")
@@ -443,8 +447,10 @@ def main():
         route = long_route(world, rearmost(slots, a).location, args.length, rng)
         path = plan(world, route, params)
         print(f"Route: {path.s[-1]:.0f} m (planned in {time.time() - t_plan:.1f} s)")
-        for i, tf in enumerate(slots):
-            racers.append(Racer(world, f"car{i + 1}", CARS[i % len(CARS)], tf, path, params))
+        driver_classes = (DRIVER_CLASSES + [Driver] * args.racers)[:args.racers]
+        for i, tf in enumerate(grid(world, a, args.racers)):
+            racers.append(Racer(world, f"car{i + 1}", CARS[i % len(CARS)], tf, path, params,
+                                driver_cls=driver_classes[i]))
         goal = carla.Location(path.xy[-1, 0], path.xy[-1, 1], 0)
         traffic = spawn_traffic(world, tm, args.traffic, [a.location, goal], rng)
         props = spawn_obstacles(world, path, args.obstacles, rng, args.max_time)
@@ -454,8 +460,8 @@ def main():
         if not args.no_telemetry:
             tel = Telemetry(args.telemetry, args, params, path, dt=DT)
             tel.add_props(props)
-        for r in racers:
-            r.start()
+        for i, r in enumerate(racers):
+            r.start(driver_classes[i])
             print(f"  {r.name} {r.car.type_id}: {r.drv.lim.summary()}")
             if tel:
                 tel.add_racer(r)
