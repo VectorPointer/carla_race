@@ -42,6 +42,25 @@ class Path:
         kernel = np.ones(2 * w + 1) / (2 * w + 1)
         return np.convolve(np.pad(k, w, mode="edge"), kernel, mode="valid")
 
+    @classmethod
+    def from_npz(cls, fname):
+        """Load a cached path (path.npz from a previous run): skips route planning."""
+        d = np.load(fname)
+        p = cls.__new__(cls)
+        p.xy, p.s, p.z = d["xy"], d["s"], d["z"]
+        p.yaw, p.kappa = d["yaw"], d["kappa"]
+        p.rel_lo, p.rel_hi, p.v_ref = d["rel_lo"], d["rel_hi"], d["v_ref"]
+        p.ds = float(np.median(np.diff(p.s))) if len(p.s) > 1 else 1.0
+        return p
+
+    def truncated(self, length):
+        """Short copy ending at `length` metres (a finish line for quick benchmark runs)."""
+        n = max(2, int(np.searchsorted(self.s, length, side="right")))
+        p = Path(self.xy[:n].copy(), self.ds, self.z[:n].copy())
+        p.rel_lo, p.rel_hi = self.rel_lo[:n].copy(), self.rel_hi[:n].copy()
+        p.v_ref = self.v_ref[:n].copy() if self.v_ref is not None else None
+        return p
+
     def __len__(self):
         return len(self.s)
 

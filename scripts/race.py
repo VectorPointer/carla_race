@@ -103,7 +103,11 @@ def spawn_obstacles(world, path, n, rng, life_time):
 
 
 def grid(world, start, n):
-    """Starting grid: the first car at `start`, the rest in adjacent lanes or behind."""
+    """Staggered starting grid: one car every 12 m, alternating the available driving lanes.
+
+    Cars never share a row: side-by-side starts made them converge towards the racing line and
+    rub for tens of metres before sorting themselves out.
+    """
     wp0 = world.get_map().get_waypoint(start.location)
     if wp0 is None:
         raise RuntimeError(f"start location {start.location} is not on a drivable lane; pick another --start")
@@ -113,7 +117,7 @@ def grid(world, start, n):
         for nxt in (row.get_left_lane(), row.get_right_lane()):
             if nxt and nxt.lane_type == carla.LaneType.Driving and nxt.lane_id * row.lane_id > 0:
                 lane.append(nxt)
-        slots += lane
+        slots.append(lane[len(slots) % len(lane)])
         prev = row.previous(12.0)
         if not prev:
             break
@@ -197,7 +201,7 @@ def draw_world_line(world, pts, color, thickness, life_time):
 
 
 class Racer:
-    def __init__(self, world, name, bp_id, spawn, path, params, driver_cls=Driver):
+    def __init__(self, world, name, bp_id, spawn, path, params, driver_cls=Driver, dt=DT):
         bpl = world.get_blueprint_library()
         bp = bpl.find(bp_id)
         if bp.has_attribute("color"):
@@ -206,23 +210,36 @@ class Racer:
         self.name, self.car = name, world.try_spawn_actor(bp, spawn)
         if self.car is None:
             raise RuntimeError(f"{name}: spawn point occupied (a previous run may have left actors behind)")
+        self.spawn = spawn  # authoritative pose until the actor has ticked (get_transform is not)
         self.col = world.spawn_actor(bpl.find("sensor.other.collision"), carla.Transform(), attach_to=self.car)
-        self.hits, self.col_events = [], []  # other actor types; (type, impulse N*s) for telemetry
+        # Collisions are counted as contact episodes, not per sensor tick: the same collision at
+        # dt=0.05 and dt=0.1 must count once. `col_events` holds one dict per episode.
+        self.hits, self.col_events, self._col_eps = [], [], {}
         self.col.listen(self._on_collision)
         self.driver_cls = driver_cls
         self.path, self.world, self.params = path, world, params
         self.drv, self.t_finish, self.vmax = None, None, 0.0
         self.manual = None  # carla.VehicleControl while a human drives, None = autonomous
         self.last_ctl = None
+        self.dt = dt
 
     def _on_collision(self, e):
+        """One collision = one contact episode with the same actor (gap < 0.5 s of simulation)."""
         imp = e.normal_impulse
+        impulse = math.sqrt(imp.x ** 2 + imp.y ** 2 + imp.z ** 2)
+        t, aid = e.timestamp, e.other_actor.id
+        ep = self._col_eps.get(aid)
+        if ep is not None and t - ep["t1"] <= 0.5:
+            ep["t1"], ep["impulse"] = t, max(ep["impulse"], impulse)
+            return
+        ep = dict(other=e.other_actor.type_id, impulse=impulse, t0=t, t1=t)
+        self._col_eps[aid] = ep
+        self.col_events.append(ep)
         self.hits.append(e.other_actor.type_id)
-        self.col_events.append((e.other_actor.type_id, math.sqrt(imp.x ** 2 + imp.y ** 2 + imp.z ** 2)))
 
     def start(self, driver_cls=None):
         driver_cls = driver_cls or self.driver_cls
-        self.drv = driver_cls(self.world, self.car, self.path, self.params)
+        self.drv = driver_cls(self.world, self.car, self.path, self.params, dt=self.dt)
 
     def set_manual(self, on):
         if on and self.manual is None:
@@ -241,9 +258,9 @@ class Racer:
         c.brake = min(c.brake + 0.2, 1.0) if keys[pygame.K_DOWN] else 0.0
         steer = 0.0
         if keys[pygame.K_LEFT]:
-            steer = min(c.steer, 0.0) - 2.5 * DT
+            steer = min(c.steer, 0.0) - 2.5 * self.dt
         elif keys[pygame.K_RIGHT]:
-            steer = max(c.steer, 0.0) + 2.5 * DT
+            steer = max(c.steer, 0.0) + 2.5 * self.dt
         c.steer = float(np.clip(steer, -0.7, 0.7))
         c.hand_brake = bool(keys[pygame.K_b])
         return c
@@ -255,7 +272,7 @@ class Racer:
             done = self.drv.perceive(frame)
             ctl = self.drive_manual(keys) if keys is not None else self.manual
         else:
-            ctl, done = self.drv.step(DT, frame)
+            ctl, done = self.drv.step(self.dt, frame)
         self.car.apply_control(ctl)
         self.last_ctl = ctl
         self.vmax = max(self.vmax, self.drv.dbg["v"])
@@ -271,7 +288,7 @@ class Racer:
                 a.destroy()
 
 
-def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None):
+def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None, dt=DT):
     """Spawn `n` racers, skipping grid slots occupied by leftovers from a previous run."""
     driver_classes = driver_classes or [Driver] * n
     racers, slots = [], iter(slots)
@@ -280,7 +297,7 @@ def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None):
         for tf in slots:
             try:
                 racers.append(Racer(world, name, car_ids[i % len(car_ids)], tf, path, params,
-                                    driver_cls=driver_classes[i]))
+                                    driver_cls=driver_classes[i], dt=dt))
                 break
             except RuntimeError as e:
                 print(f"  {e}; trying the next grid slot")
@@ -469,11 +486,15 @@ def main():
     try:
         t_plan = time.time()
         slots = grid(world, a, args.racers + 4)  # spares in case a slot is occupied
-        route = long_route(world, rearmost(slots, a).location, args.length, rng)
-        path = plan(world, route, params)
-        print(f"Route: {path.s[-1]:.0f} m (planned in {time.time() - t_plan:.1f} s)")
         driver_classes = (DRIVER_CLASSES + [Driver] * args.racers)[:args.racers]
-        racers += spawn_racers(world, args.racers, CARS, slots, path, params, driver_classes)
+        racers += spawn_racers(world, args.racers, CARS, slots, None, params, driver_classes)
+        # Plan from the rearmost car actually spawned, so every grid slot is on the route.
+        back = rearmost([r.spawn for r in racers], a)
+        route = long_route(world, back.location, args.length, rng)
+        path = plan(world, route, params)
+        for r in racers:
+            r.path = path
+        print(f"Route: {path.s[-1]:.0f} m (planned in {time.time() - t_plan:.1f} s)")
         goal = carla.Location(path.xy[-1, 0], path.xy[-1, 1], 0)
         traffic = spawn_traffic(world, tm, args.traffic, [a.location, goal], rng)
         props = spawn_obstacles(world, path, args.obstacles, rng, args.max_time)

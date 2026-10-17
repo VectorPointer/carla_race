@@ -28,7 +28,7 @@ from race import (  # noqa: E402
 
 from carla_race.connection import connect  # noqa: E402
 from carla_race.driver import Params  # noqa: E402
-from carla_race.planner import long_route, plan  # noqa: E402
+from carla_race.planner import Path, long_route, plan  # noqa: E402
 from carla_race.telemetry import Telemetry  # noqa: E402
 
 
@@ -45,6 +45,9 @@ def main():
     ap.add_argument("--set", action="append", default=[], help="override a parameter: name=value")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--max-time", type=float, default=600.0)
+    ap.add_argument("--dt", type=float, default=DT, help="simulation step in seconds (default 0.05)")
+    ap.add_argument("--path", default=None, help="reuse a path.npz from a previous run (skips planning)")
+    ap.add_argument("--path-limit", type=float, default=None, help="finish line at this many metres (short test)")
     ap.add_argument("--json", default=None, help="append the result as a JSON line to this file")
     ap.add_argument("--telemetry", default=RUNS_DIR, help="directory for the run telemetry")
     ap.add_argument("--no-telemetry", action="store_true")
@@ -58,7 +61,7 @@ def main():
 
     client, world = connect(map_name=args.map, timeout=180.0)
     settings = world.get_settings()
-    settings.synchronous_mode, settings.fixed_delta_seconds = True, DT
+    settings.synchronous_mode, settings.fixed_delta_seconds = True, args.dt
     settings.no_rendering_mode = True
     world.apply_settings(settings)
     tm = client.get_trafficmanager()
@@ -69,9 +72,18 @@ def main():
     racers, others, tel, t = [], [], None, 0.0
     try:
         slots = grid(world, a, args.racers + 4)  # spares in case a slot is occupied
-        route = long_route(world, rearmost(slots, a).location, args.length, rng)
-        path = plan(world, route, params)
-        racers += spawn_racers(world, args.racers, cars, slots, path, params)
+        racers += spawn_racers(world, args.racers, cars, slots, None, params, dt=args.dt)
+        if args.path:
+            path = Path.from_npz(args.path)  # fast: reuse the route of a previous run
+        else:
+            # Plan from the rearmost car actually spawned, so every grid slot is on the route.
+            back = rearmost([r.spawn for r in racers], a)
+            route = long_route(world, back.location, args.length, rng)
+            path = plan(world, route, params)
+        if args.path_limit and path.s[-1] > args.path_limit:
+            path = path.truncated(args.path_limit)
+        for r in racers:
+            r.path = path
         goal = carla.Location(path.xy[-1, 0], path.xy[-1, 1], 0)
         traffic = spawn_traffic(world, tm, args.traffic, [a.location, goal], rng)
         props = spawn_obstacles(world, path, args.obstacles, rng, 5.0)
@@ -79,7 +91,7 @@ def main():
         for _ in range(20):
             world.tick()
         if not args.no_telemetry:
-            tel = Telemetry(args.telemetry, args, params, path, dt=DT)
+            tel = Telemetry(args.telemetry, args, params, path, dt=args.dt)
             tel.add_props(props)
         for r in racers:
             r.start()
@@ -92,7 +104,7 @@ def main():
         t, wall = 0.0, time.time()
         while t < args.max_time and not all(r.t_finish is not None for r in racers):
             frame = world.tick()
-            t += DT
+            t += args.dt
             for r in racers:
                 if r.t_finish is None:
                     r.step(t, frame)

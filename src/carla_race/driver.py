@@ -35,9 +35,9 @@ class Params:
     a_brk: float = 5.0          # m/s^2, generic braking (same)
     # lateral grip adaptation: a_lat is raised until the car slides at beta_max
     beta_max: float = 0.10      # rad, allowed sideslip angle (~6 deg: controlled drift)
-    adapt_up: float = 0.08      # 1/s, relative increase of a_lat when cornering without sliding
-    adapt_dn: float = 0.6       # 1/s, relative decrease when sliding too much or leaving the line
-    a_lat_min: float = 4.0
+    adapt_up: float = 0.15      # 1/s, relative increase of a_lat when cornering without sliding
+    adapt_dn: float = 0.3       # 1/s, relative decrease when sliding too much or leaving the line
+    a_lat_min: float = 5.5      # don't let the estimated grip collapse and lose corner speed
     a_lat_max: float = 25.0
     # longitudinal (max braking: from the physics model, corrected by online measurement)
     brk_frac: float = 1.0       # fraction of max braking used in the profile (at the limit)

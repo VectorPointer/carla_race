@@ -168,9 +168,9 @@ class Telemetry:
         if drv.n_replan != pv["replan"]:
             self.event(t, r.name, "replan", a_lat=_num(drv.a_lat), brk=_num(drv.brake_decel), s=_num(drv.path.s[i]))
             pv["replan"] = drv.n_replan
-        for other, impulse in r.col_events[pv["hits"]:]:
-            self.event(t, r.name, "collision", other=other, impulse=_num(impulse, 1), v=_num(d["v"]),
-                       s=_num(drv.path.s[i]), mode=d["mode"])
+        for c in r.col_events[pv["hits"]:]:
+            self.event(t, r.name, "collision", other=c["other"], impulse=_num(c["impulse"], 1),
+                       t0=_num(c["t0"]), v=_num(d["v"]), s=_num(drv.path.s[i]), mode=d["mode"])
         pv["hits"] = len(r.col_events)
         if r.t_finish is not None:
             self.event(t, r.name, "finish", time=_num(r.t_finish))
