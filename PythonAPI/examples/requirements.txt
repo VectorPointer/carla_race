@@ -1,6 +1,6 @@
 future
 numpy; python_version < '3.0'
-numpy==1.18.4; python_version >= '3.0'
+numpy==1.22.0; python_version >= '3.0'
 pygame==2.5.2
 matplotlib
 open3d==0.17.0
