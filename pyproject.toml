@@ -1,0 +1,8 @@
+[tool.ruff]
+# CARLA 0.9.15 ships a Python 3.7 interpreter.
+target-version = "py37"
+line-length = 120
+
+[tool.ruff.lint]
+# F: undefined names / unused imports (typos); E9: syntax/runtime; B: common bugs; I: import order.
+select = ["F", "E9", "B", "I"]

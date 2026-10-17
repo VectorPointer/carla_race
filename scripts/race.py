@@ -25,6 +25,7 @@ import time
 import carla
 import numpy as np
 import pygame
+
 from carla_race.connection import connect
 from carla_race.driver import Driver, Params, StateFeedbackDriver
 from carla_race.planner import long_route, plan
@@ -104,6 +105,8 @@ def spawn_obstacles(world, path, n, rng, life_time):
 def grid(world, start, n):
     """Starting grid: the first car at `start`, the rest in adjacent lanes or behind."""
     wp0 = world.get_map().get_waypoint(start.location)
+    if wp0 is None:
+        raise RuntimeError(f"start location {start.location} is not on a drivable lane; pick another --start")
     slots, row = [], wp0
     while len(slots) < n:
         lane = [row]
@@ -115,6 +118,8 @@ def grid(world, start, n):
         if not prev:
             break
         row = prev[0]
+    if not slots:
+        raise RuntimeError("could not build a starting grid at this location")
     out = []
     for wp in slots[:n]:
         t = wp.transform
@@ -198,7 +203,9 @@ class Racer:
         if bp.has_attribute("color"):
             bp.set_attribute("color", rng_color(name))
         bp.set_attribute("role_name", name)
-        self.name, self.car = name, world.spawn_actor(bp, spawn)
+        self.name, self.car = name, world.try_spawn_actor(bp, spawn)
+        if self.car is None:
+            raise RuntimeError(f"{name}: spawn point occupied (a previous run may have left actors behind)")
         self.col = world.spawn_actor(bpl.find("sensor.other.collision"), carla.Transform(), attach_to=self.car)
         self.hits, self.col_events = [], []  # other actor types; (type, impulse N*s) for telemetry
         self.col.listen(self._on_collision)
@@ -262,6 +269,24 @@ class Racer:
         for a in (self.col, self.car):
             if a.is_alive:
                 a.destroy()
+
+
+def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None):
+    """Spawn `n` racers, skipping grid slots occupied by leftovers from a previous run."""
+    driver_classes = driver_classes or [Driver] * n
+    racers, slots = [], iter(slots)
+    for i in range(n):
+        name = f"car{i + 1}"
+        for tf in slots:
+            try:
+                racers.append(Racer(world, name, car_ids[i % len(car_ids)], tf, path, params,
+                                    driver_cls=driver_classes[i]))
+                break
+            except RuntimeError as e:
+                print(f"  {e}; trying the next grid slot")
+        else:
+            raise RuntimeError(f"no free grid slot left to spawn {name}")
+    return racers
 
 
 class View:
@@ -443,14 +468,12 @@ def main():
     racers, others, view, tel = [], [], None, None
     try:
         t_plan = time.time()
-        slots = grid(world, a, args.racers)
+        slots = grid(world, a, args.racers + 4)  # spares in case a slot is occupied
         route = long_route(world, rearmost(slots, a).location, args.length, rng)
         path = plan(world, route, params)
         print(f"Route: {path.s[-1]:.0f} m (planned in {time.time() - t_plan:.1f} s)")
         driver_classes = (DRIVER_CLASSES + [Driver] * args.racers)[:args.racers]
-        for i, tf in enumerate(grid(world, a, args.racers)):
-            racers.append(Racer(world, f"car{i + 1}", CARS[i % len(CARS)], tf, path, params,
-                                driver_cls=driver_classes[i]))
+        racers += spawn_racers(world, args.racers, CARS, slots, path, params, driver_classes)
         goal = carla.Location(path.xy[-1, 0], path.xy[-1, 1], 0)
         traffic = spawn_traffic(world, tm, args.traffic, [a.location, goal], rng)
         props = spawn_obstacles(world, path, args.obstacles, rng, args.max_time)

@@ -14,7 +14,18 @@ import carla
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from race import CARS, DT, PARAMS_FILE, RUNS_DIR, Racer, grid, rearmost, spawn_obstacles, spawn_traffic  # noqa: E402
+from race import (  # noqa: E402
+    CARS,
+    DT,
+    PARAMS_FILE,
+    RUNS_DIR,
+    grid,
+    rearmost,
+    spawn_obstacles,
+    spawn_racers,
+    spawn_traffic,
+)
+
 from carla_race.connection import connect  # noqa: E402
 from carla_race.driver import Params  # noqa: E402
 from carla_race.planner import long_route, plan  # noqa: E402
@@ -57,11 +68,10 @@ def main():
     a = spawns[args.start] if args.start is not None else rng.choice(spawns)
     racers, others, tel, t = [], [], None, 0.0
     try:
-        slots = grid(world, a, args.racers)
+        slots = grid(world, a, args.racers + 4)  # spares in case a slot is occupied
         route = long_route(world, rearmost(slots, a).location, args.length, rng)
         path = plan(world, route, params)
-        for i, tf in enumerate(slots):
-            racers.append(Racer(world, f"car{i + 1}", cars[i % len(cars)], tf, path, params))
+        racers += spawn_racers(world, args.racers, cars, slots, path, params)
         goal = carla.Location(path.xy[-1, 0], path.xy[-1, 1], 0)
         traffic = spawn_traffic(world, tm, args.traffic, [a.location, goal], rng)
         props = spawn_obstacles(world, path, args.obstacles, rng, 5.0)

@@ -4,6 +4,7 @@ import random
 import time
 
 import carla
+
 from carla_race.connection import connect
 
 

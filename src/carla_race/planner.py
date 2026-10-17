@@ -147,6 +147,8 @@ def long_route(world, start_loc, length, rng, min_leg=300.0):
     route, total, cur = [], 0.0, start_loc
     for _ in range(50):
         far = [p.location for p in spawns if p.location.distance(cur) > min_leg]
+        if not far:
+            break
         leg = grp.trace_route(cur, rng.choice(far))
         if len(leg) < 10:
             continue
@@ -156,6 +158,8 @@ def long_route(world, start_loc, length, rng, min_leg=300.0):
         cur = leg[-1][0].transform.location
         if total >= length:
             break
+    if not route:
+        raise RuntimeError("A* could not find a route from the start; try another --start")
     return route
 
 
@@ -165,6 +169,8 @@ def plan(world, route, p, ds=1.0, margin=1.5, same_dir_only=False, racing_line=T
 
     margin: minimum distance from the car axis to the road edge (half width + clearance).
     """
+    if len(route) < 2:
+        raise RuntimeError("route too short to plan a racing line")
     pts = np.array([[wp.transform.location.x, wp.transform.location.y] for wp, _ in route])
     zs = np.array([wp.transform.location.z for wp, _ in route])
     ext = np.array([_road_extents(wp, same_dir_only) for wp, _ in route])  # (left, right)
@@ -172,6 +178,8 @@ def plan(world, route, p, ds=1.0, margin=1.5, same_dir_only=False, racing_line=T
     pts, zs, ext = pts[keep], zs[keep], ext[keep]
     seg = np.hypot(*np.diff(pts, axis=0).T)
     s = np.concatenate([[0.0], np.cumsum(seg)])
+    if s[-1] < 10.0:
+        raise RuntimeError(f"route too short ({s[-1]:.1f} m) to plan a racing line")
     s_new = np.arange(0.0, s[-1], ds)
     xy = np.stack([np.interp(s_new, s, pts[:, 0]), np.interp(s_new, s, pts[:, 1])], axis=1)
     lo = -np.maximum(np.interp(s_new, s, ext[:, 0]) - margin, 0.0)  # left = negative
