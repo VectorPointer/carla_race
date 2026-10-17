@@ -53,7 +53,9 @@ class Params:
     k_slip: float = 1.0         # counter-steer gain on the sideslip angle
     steer_rate: float = 3.0     # 1/s, max steering rate (normalized)
     steer_rate_hi: float = 1.2  # 1/s, same at high speed
-    pedal_rate: float = 5.0     # 1/s, max throttle/brake rate
+    pedal_rate: float = 5.0     # 1/s, max rate at which the pedals are released
+    brake_rate: float = 3.5     # 1/s, max rate at which the brake is applied
+    ff_dead: float = 0.8        # m/s^2, profile slopes below this are handled by coasting
     # avoidance
     d_min: float = 1.5          # m, minimum gap when stopping behind an obstacle
     margin: float = 0.35        # m, extra lateral clearance to obstacles
@@ -140,7 +142,7 @@ class Driver:
             s_lo, s_hi = t["s"]
             if s_hi < s_ego - self.half_l or s_lo > s_ego + radius:
                 continue
-            ahead = s_lo - s_ego > self.half_l
+            ahead = 0.5 * (s_lo + s_hi) > s_ego + 0.3  # centre ahead: react before contact
             obs.append((t["xy"], t["yaw"], t["ext"], t["v"], ahead))
             z0, top = t["z"]
             seen.append(dict(id=t["id"], c=(t["xy"][0], t["xy"][1], z0 + 0.5 * top), yaw=t["yaw"],
@@ -361,15 +363,17 @@ class Driver:
         if ctl is not None:
             return ctl, False
 
-        # feedforward: deceleration required by the profile slightly ahead (actuator lag)
+        # feedforward: deceleration required by the profile slightly ahead (actuator lag),
+        # averaged over ~2 m so the discrete profile does not make the pedal chatter
         i0 = min(self.idx + int(v * p.preview / path.ds), len(path) - 2)
-        a_ff = v * (self.v_ref[i0 + 1] - self.v_ref[i0]) / path.ds
+        i1 = min(i0 + max(1, int(round(2.0 / path.ds))), len(path) - 1)
+        a_ff = v * (self.v_ref[i1] - self.v_ref[i0]) / ((i1 - i0) * path.ds)
         err = v_t - v
         # the slope of the profile only says how to brake while riding on it: well below it (after a
         # slow corner, a stop or the start) the car must accelerate, even inside a braking zone
         on_profile = err < p.ff_band
         throttle = brake = 0.0
-        if err > -0.5 and (a_ff > -0.5 or not on_profile):
+        if err > -0.5 and (a_ff > -p.ff_dead or not on_profile):
             self.integral = float(np.clip(self.integral + max(err, 0) * dt, 0, 5))
             throttle = float(np.clip(p.kp_thr * err + 0.08 * self.integral, 0, 1))
         else:
@@ -383,10 +387,17 @@ class Driver:
         sr = p.steer_rate_hi + (p.steer_rate - p.steer_rate_hi) / (1.0 + (v / 12.0) ** 2)
         self.steer += float(np.clip(steer - self.steer, -sr * dt, sr * dt))
         pr = p.pedal_rate * dt
-        self.throttle += float(np.clip(throttle - self.throttle, -pr, pr))
-        self.brake = brake if emergency or brake > self.brake else self.brake + float(np.clip(brake - self.brake, -pr, pr))
         if emergency:
-            self.throttle = 0.0
+            self.throttle, self.brake = 0.0, brake
+        else:
+            if brake > self.brake:  # apply smoothly, release at the pedal rate
+                self.brake = min(brake, self.brake + p.brake_rate * dt)
+            else:
+                self.brake = max(brake, self.brake - pr)
+            if self.brake > 0.05 or brake > 0.05:  # never throttle and brake together
+                self.throttle = 0.0
+            else:
+                self.throttle += float(np.clip(throttle - self.throttle, -pr, pr))
         return carla.VehicleControl(throttle=self.throttle, steer=self.steer, brake=self.brake), done
 
 

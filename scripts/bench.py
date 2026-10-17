@@ -19,6 +19,7 @@ from race import (  # noqa: E402
     DT,
     PARAMS_FILE,
     RUNS_DIR,
+    Video,
     grid,
     rearmost,
     spawn_obstacles,
@@ -27,7 +28,7 @@ from race import (  # noqa: E402
 )
 
 from carla_race.connection import connect  # noqa: E402
-from carla_race.driver import Params  # noqa: E402
+from carla_race.driver import Driver, Params, StateFeedbackDriver  # noqa: E402
 from carla_race.planner import Path, long_route, plan  # noqa: E402
 from carla_race.telemetry import Telemetry  # noqa: E402
 
@@ -48,6 +49,11 @@ def main():
     ap.add_argument("--dt", type=float, default=DT, help="simulation step in seconds (default 0.05)")
     ap.add_argument("--path", default=None, help="reuse a path.npz from a previous run (skips planning)")
     ap.add_argument("--path-limit", type=float, default=None, help="finish line at this many metres (short test)")
+    ap.add_argument("--video", default=None, help="record the race to this mp4")
+    ap.add_argument("--video-fps", type=float, default=5.0, help="camera frames per simulated second")
+    ap.add_argument("--video-size", default="640x360", help="WxH of the recorded video")
+    ap.add_argument("--driver", choices=("pursuit", "state"), default="pursuit",
+                    help="lateral controller: pure pursuit or state feedback")
     ap.add_argument("--json", default=None, help="append the result as a JSON line to this file")
     ap.add_argument("--telemetry", default=RUNS_DIR, help="directory for the run telemetry")
     ap.add_argument("--no-telemetry", action="store_true")
@@ -69,10 +75,12 @@ def main():
     tm.set_random_device_seed(args.seed)
     spawns = world.get_map().get_spawn_points()
     a = spawns[args.start] if args.start is not None else rng.choice(spawns)
-    racers, others, tel, t = [], [], None, 0.0
+    racers, others, tel, video, t = [], [], None, None, 0.0
     try:
         slots = grid(world, a, args.racers + 4)  # spares in case a slot is occupied
-        racers += spawn_racers(world, args.racers, cars, slots, None, params, dt=args.dt)
+        driver_cls = StateFeedbackDriver if args.driver == "state" else Driver
+        racers += spawn_racers(world, args.racers, cars, slots, None, params,
+                               [driver_cls] * args.racers, dt=args.dt)
         if args.path:
             path = Path.from_npz(args.path)  # fast: reuse the route of a previous run
         else:
@@ -101,6 +109,9 @@ def main():
         truth = [(r.name, r.car) for r in racers] + [("traffic", c) for c in traffic]
         if tel:
             tel.start(0.0, racers)  # headless: the whole run is one segment
+        if args.video:
+            vw, vh = (int(x) for x in args.video_size.lower().split("x"))
+            video = Video(args.video, world, racers[-1].car, w=vw, h=vh, fps=args.video_fps)
         t, wall = 0.0, time.time()
         while t < args.max_time and not all(r.t_finish is not None for r in racers):
             frame = world.tick()
@@ -130,6 +141,8 @@ def main():
             with open(args.json, "a") as f:
                 f.write(json.dumps(dict(args=vars(args), res=res)) + "\n")
     finally:
+        if video is not None:
+            video.close()
         out = tel.close(t, racers) if tel else None
         if out:
             print(f"Telemetry: {os.path.abspath(out)}")

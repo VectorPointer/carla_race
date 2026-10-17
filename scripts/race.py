@@ -306,6 +306,46 @@ def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None, dt
     return racers
 
 
+class Video:
+    """Chase-camera recording of a car, encoded straight to mp4 with ffmpeg."""
+
+    def __init__(self, path, world, car, w=640, h=360, fps=5.0):
+        import subprocess
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
+        self.proc = subprocess.Popen(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra",
+             "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", "-an", "-c:v", "libx264",
+             "-preset", "veryfast", "-pix_fmt", "yuv420p", path],
+            stdin=subprocess.PIPE)
+        bpl = world.get_blueprint_library()
+        bp = bpl.find("sensor.camera.rgb")
+        bp.set_attribute("image_size_x", str(w))
+        bp.set_attribute("image_size_y", str(h))
+        bp.set_attribute("fov", "88")
+        bp.set_attribute("sensor_tick", str(1.0 / fps))
+        tf = carla.Transform(carla.Location(x=-10.0, z=3.8), carla.Rotation(pitch=-7.0))
+        self.cam = world.spawn_actor(bp, tf, attach_to=car,
+                                     attachment_type=carla.AttachmentType.SpringArmGhost)
+        self.cam.listen(self._on_image)
+
+    def _on_image(self, image):
+        try:
+            self.proc.stdin.write(image.raw_data)  # BGRA, same layout as the sensor
+        except (BrokenPipeError, ValueError):
+            pass
+
+    def close(self):
+        if self.cam is not None and self.cam.is_alive:
+            self.cam.stop()
+            self.cam.destroy()
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=30)
+        except Exception:
+            pass
+
+
 class View:
     """Pygame window with a chase camera of the selected car and a HUD."""
 
