@@ -28,7 +28,7 @@ from race import (  # noqa: E402
 )
 
 from carla_race.connection import connect  # noqa: E402
-from carla_race.driver import Driver, Params, StateFeedbackDriver  # noqa: E402
+from carla_race.driver import Driver, MPCDriver, NonlinearStateFeedbackDriver, Params, StateFeedbackDriver  # noqa: E402
 from carla_race.planner import Path, long_route, plan  # noqa: E402
 from carla_race.telemetry import Telemetry  # noqa: E402
 
@@ -52,8 +52,8 @@ def main():
     ap.add_argument("--video", default=None, help="record the race to this mp4")
     ap.add_argument("--video-fps", type=float, default=5.0, help="camera frames per simulated second")
     ap.add_argument("--video-size", default="640x360", help="WxH of the recorded video")
-    ap.add_argument("--driver", choices=("pursuit", "state"), default="pursuit",
-                    help="lateral controller: pure pursuit or state feedback")
+    ap.add_argument("--driver", choices=("pursuit", "state", "nonlinear", "mpc"), default="pursuit",
+                    help="lateral controller: pure pursuit, state feedback, nonlinear state feedback, or MPC")
     ap.add_argument("--json", default=None, help="append the result as a JSON line to this file")
     ap.add_argument("--telemetry", default=RUNS_DIR, help="directory for the run telemetry")
     ap.add_argument("--no-telemetry", action="store_true")
@@ -78,7 +78,8 @@ def main():
     racers, others, tel, video, t = [], [], None, None, 0.0
     try:
         slots = grid(world, a, args.racers + 4)  # spares in case a slot is occupied
-        driver_cls = StateFeedbackDriver if args.driver == "state" else Driver
+        driver_cls = {"pursuit": Driver, "state": StateFeedbackDriver,
+                  "nonlinear": NonlinearStateFeedbackDriver, "mpc": MPCDriver}[args.driver]
         racers += spawn_racers(world, args.racers, cars, slots, None, params,
                                [driver_cls] * args.racers, dt=args.dt)
         if args.path:

@@ -22,6 +22,11 @@ from dataclasses import asdict, dataclass, fields
 import carla
 import numpy as np
 
+try:
+    import casadi as ca
+except ImportError:
+    ca = None
+
 from carla_race.perception import Lidar
 from carla_race.physics import VehicleLimits
 
@@ -437,4 +442,127 @@ class StateFeedbackDriver(Driver):
                  - self.k_psi * e_psi
                  - self.k_beta * beta
                  - self.k_r * yaw_rate)
+        return delta, beta, alpha
+
+class NonlinearStateFeedbackDriver(Driver):
+    """Shared race driver with non linear state-feedback lateral steering."""
+
+    k_y = 0.18
+    k_psi = 1.2
+    k_beta = 0.8
+    k_r = 0.08
+    k_ff = 1.0
+
+    def _lateral_delta(self, x, y, yaw, vel, v, pts):
+
+        def sinc(x):
+            """Normalized sinc function: sin(x)/x."""
+            return 1.0 if abs(x) < 1e-6 else math.sin(x) / x
+
+        path = self.path
+        ref_x, ref_y = pts[0]
+        ref_yaw = path.yaw[self.idx]
+
+        lookahead = float(np.clip(self.p.la0 + self.p.la_k * v, self.p.la0, self.p.la_max))
+        rel = pts - np.array([x, y])
+        distances = np.hypot(rel[:, 0], rel[:, 1])
+        target_idx = int(np.argmax(distances >= lookahead)) if np.any(distances >= lookahead) else len(pts) - 1
+        alpha = math.atan2(rel[target_idx, 1], rel[target_idx, 0]) - yaw
+        alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
+
+        right_x, right_y = -math.sin(ref_yaw), math.cos(ref_yaw)
+        e_y = right_x * (x - ref_x) + right_y * (y - ref_y)
+        e_psi = (yaw - ref_yaw + math.pi) % (2 * math.pi) - math.pi
+
+        beta = 0.0
+        if v > 4.0:
+            beta = (math.atan2(vel.y, vel.x) - yaw + math.pi) % (2 * math.pi) - math.pi
+            beta = float(np.clip(beta, -0.8, 0.8))
+
+        yaw_rate = math.radians(self.car.get_angular_velocity().z)
+        delta = (self.k_ff * math.atan(self.L * path.kappa[self.idx])
+                 - self.k_y * sinc(e_psi) * e_y
+                 - self.k_psi * e_psi
+                 - self.k_beta * beta
+                 - self.k_r * yaw_rate)
+        return delta, beta, alpha
+
+
+class MPCDriver(Driver):
+    """Kinematic-error MPC for lateral path tracking."""
+
+    horizon = 10
+    q_y = 3.0
+    q_psi = 2.0
+    r_delta = 0.08
+    r_rate = 1.5
+
+    def __init__(self, *args, **kwargs):
+        if ca is None:
+            raise RuntimeError("MPCDriver requires CasADi; install it in the CARLA Python environment")
+        self.dt = kwargs.get("dt", 0.05)
+        super().__init__(*args, **kwargs)
+        self._build_mpc()
+
+    def _build_mpc(self):
+        n = self.horizon
+        self._mpc_x0 = ca.SX.sym("x0", 2)
+        self._mpc_v = ca.SX.sym("v")
+        self._mpc_kappa = ca.SX.sym("kappa", n)
+        self._mpc_prev = ca.SX.sym("prev_delta")
+        controls = ca.SX.sym("delta", n)
+        state = self._mpc_x0
+        cost = 0
+        dt = self.dt
+        for i in range(n):
+            delta = controls[i]
+            ey, epsi = state[0], state[1]
+            cost += self.q_y * ey ** 2 + self.q_psi * epsi ** 2
+            cost += self.r_delta * delta ** 2
+            previous = self._mpc_prev if i == 0 else controls[i - 1]
+            cost += self.r_rate * (delta - previous) ** 2
+            state = ca.vertcat(
+                ey + dt * self._mpc_v * ca.sin(epsi),
+                epsi + dt * (self._mpc_v / self.L * ca.tan(delta) - self._mpc_kappa[i] * self._mpc_v),
+            )
+        cost += self.q_y * state[0] ** 2 + self.q_psi * state[1] ** 2
+        nlp = {"x": controls, "p": ca.vertcat(self._mpc_x0, self._mpc_v, self._mpc_kappa, self._mpc_prev), "f": cost}
+        self._mpc_solver = ca.nlpsol("mpc", "ipopt", nlp, {
+            "ipopt.print_level": 0,
+            "print_time": 0,
+            "ipopt.max_iter": 30,
+        })
+        self._mpc_last = np.zeros(n)
+
+    def _lateral_delta(self, x, y, yaw, vel, v, pts):
+        path = self.path
+        ref_x, ref_y = pts[0]
+        ref_yaw = path.yaw[self.idx]
+        right_x, right_y = -math.sin(ref_yaw), math.cos(ref_yaw)
+        e_y = right_x * (x - ref_x) + right_y * (y - ref_y)
+        e_psi = (yaw - ref_yaw + math.pi) % (2 * math.pi) - math.pi
+        kappa_idx = np.asarray(self.plan_ii[:self.horizon], dtype=int)
+        if len(kappa_idx) < self.horizon:
+            kappa_idx = np.pad(kappa_idx, (0, self.horizon - len(kappa_idx)), mode="edge")
+        kappa = path.kappa[np.clip(kappa_idx, 0, len(path.kappa) - 1)]
+        delta_limit = self.max_steer * self.lim.steer_factor(v)
+        previous = float(self._mpc_last[0])
+        p = np.concatenate(([e_y, e_psi, max(v, 0.1)], kappa, [previous]))
+        try:
+            result = self._mpc_solver(
+                x0=self._mpc_last,
+                p=p,
+                lbx=-delta_limit,
+                ubx=delta_limit,
+            )
+            sequence = np.asarray(result["x"]).reshape(-1)
+            self._mpc_last = np.concatenate((sequence[1:], [sequence[-1]]))
+            delta = float(sequence[0])
+        except RuntimeError:
+            delta = previous
+        alpha = math.atan2(pts[min(len(pts) - 1, 1), 1] - y, pts[min(len(pts) - 1, 1), 0] - x) - yaw
+        alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
+        beta = 0.0
+        if v > 4.0:
+            beta = (math.atan2(vel.y, vel.x) - yaw + math.pi) % (2 * math.pi) - math.pi
         return delta, beta, alpha
