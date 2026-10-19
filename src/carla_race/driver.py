@@ -297,7 +297,7 @@ class Driver:
         alpha = math.atan2(rel[k, 1], rel[k, 0]) - yaw
         alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
         delta = math.atan2(2 * self.L * math.sin(alpha), max(dist[k], 1e-3))
-
+        # SLIP beta correction. Velocities faster than 4 m/s are slippery during cornering.
         beta = 0.0
         if v > 4.0:
             beta = (math.atan2(vel.y, vel.x) - yaw + math.pi) % (2 * math.pi) - math.pi
@@ -541,10 +541,8 @@ class MPCDriver(Driver):
         right_x, right_y = -math.sin(ref_yaw), math.cos(ref_yaw)
         e_y = right_x * (x - ref_x) + right_y * (y - ref_y)
         e_psi = (yaw - ref_yaw + math.pi) % (2 * math.pi) - math.pi
-        kappa_idx = np.asarray(self.plan_ii[:self.horizon], dtype=int)
-        if len(kappa_idx) < self.horizon:
-            kappa_idx = np.pad(kappa_idx, (0, self.horizon - len(kappa_idx)), mode="edge")
-        kappa = path.kappa[np.clip(kappa_idx, 0, len(path.kappa) - 1)]
+        sample_s = path.s[self.idx] + np.arange(self.horizon) * max(v, 0.1) * self.dt
+        kappa = np.interp(sample_s, path.s, path.kappa)
         delta_limit = self.max_steer * self.lim.steer_factor(v)
         previous = float(self._mpc_last[0])
         p = np.concatenate(([e_y, e_psi, max(v, 0.1)], kappa, [previous]))
