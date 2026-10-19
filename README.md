@@ -20,17 +20,29 @@ python3 PythonAPI/examples/generate_traffic.py --number-of-vehicles 30 --number-
 python3 scripts/race.py --length 5000 --racers 2            # 2 cars, ~5 km
 python3 scripts/race.py --traffic 30 --obstacles 5 --speed 2
 ```
-Keys in the pygame window: `C` CARLA camera free/follow, `TAB` switch car,
-`+`/`-` simulation speed (x0.1 … x8, max), `L` trajectories in the window, `K` trajectories in CARLA,
-`S` sensors, `M` autonomous/manual, `T` record telemetry, `P`/`SPACE` pause, `ESC`/`Q` quit.
+Keys in the pygame window:
+- `C` CARLA camera free/follow
+- `TAB` switch car
+- `+`/`-` simulation speed (x0.1 … x8, max)
+- `L` trajectories in the window
+- `K` trajectories in CARLA,
+- `S` sensors
+- `M` autonomous/manual
+- `T` record telemetry
+- `P`/`SPACE` pause
+- `ESC`/`Q` quit.
 
-Manual driving (`M` on the selected car): arrows `UP` throttle, `DOWN` brake, `LEFT`/`RIGHT` steer,
-`R` reverse gear, `B` handbrake. `M` again (or `TAB` to another car) gives the car back to the
-autonomous driver, which continues from wherever the car is. The sensors keep working while
-driving manually.
+Manual driving (`M` on the selected car):
+- arrows `UP` throttle
+- `DOWN` brake
+- `LEFT`/`RIGHT` steer
+- `R` reverse gear
+- `B` handbrake
 
-If a car gets stuck (wedged against a barrier, spun, blocked by a stopped car), the driver
-reverses a few metres turning the nose towards the free side and continues.
+`M` again (or `TAB` to another car) gives the car back to the
+autonomous driver, which continues from wherever the car is. The sensors keep working while driving manually.
+
+If a car gets stuck (wedged against a barrier, spun, blocked by a stopped car), the driver reverses a few metres turning the nose towards the free side and continues.
 
 The cars perceive the other cars and obstacles only through five roof-mounted LiDARs
 (`src/carla_race/perception.py`): a long-range front one (120 m, 50 deg), two at +-45 deg (80 m)
@@ -83,3 +95,44 @@ python3.12 -m pip install --user --break-system-packages uv
 - `src/carla_race/` — algorithm code (connection, route, control).
 - `scripts/` — executable scripts.
 - `notebooks/` — experiments.
+
+## Windows
+
+### setup
+install python 3.7 and Carla 0.9.15.  
+`winget install Python.Python.3.7 --source winget`  
+https://github.com/carla-simulator/carla/releases/tag/0.9.15/  
+
+optional: create virtual enviorment  
+`py -3.7 -m venv .venv`  
+activate virtual enviorment  
+`.venv\Source\activate`  
+`python -m pip install --upgrade pip`  
+
+install carla .whl  
+`pip install C:\\...\WindowsNoEditor\PythonAPI\carla\dist\carla-0.9.15-cp37-cp37m-win_amd64.whl`  
+
+install carla requirements  
+shapely version does not exist for windows, modify requirements.txt from  
+`Shapely==1.6.4.post2` to `Shapely`  
+`pip install -r .\PythonAPI\carla\requirements.txt`  
+
+### Initialize server
+`cd "C:\CARLA_0.9.15\WindowsNoEditor"`  
+`.\CarlaUE4.exe -quality-level=Low -carla-rpc-port=2000`  
+
+### 
+Before executing any script(CMD):
+- `set "PYTHONPATH=%CD%\src"`  
+
+Optional example - initialize traffic
+`python PythonAPI/examples/generate_traffic.py --number-of-vehicles 30 --number-of-walkers 10`  
+
+first race
+```bash
+python scripts/race.py --length 5000 --racers 2 
+```
+2 cars, ~5 km
+```bash
+python scripts/race.py --traffic 30 --obstacles 5 --speed 2
+```
