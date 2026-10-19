@@ -27,7 +27,7 @@ import numpy as np
 import pygame
 
 from carla_race.connection import connect
-from carla_race.driver import Driver, Params, StateFeedbackDriver
+from carla_race.driver import Driver, MPCDriver, NonlinearStateFeedbackDriver, Params, StateFeedbackDriver
 from carla_race.planner import long_route, plan
 from carla_race.telemetry import Telemetry
 
@@ -37,7 +37,7 @@ PARAMS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pa
 RUNS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runs")
 CARS = ["vehicle.tesla.model3", "vehicle.ford.mustang", "vehicle.audi.tt", "vehicle.mercedes.coupe_2020"]
 # Replace entries with different Driver subclasses or compatible driver factories.
-DRIVER_CLASSES = [Driver, StateFeedbackDriver, Driver]
+DRIVER_CLASSES = [Driver, StateFeedbackDriver, NonlinearStateFeedbackDriver, MPCDriver]
 
 
 def chase_camera(world, tr):
