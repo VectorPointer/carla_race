@@ -408,11 +408,10 @@ class Driver:
 
 class StateFeedbackDriver(Driver):
     """Shared race driver with state-feedback lateral steering."""
-
-    k_y = 0.18
-    k_psi = 1.2
-    k_beta = 0.8
-    k_r = 0.08
+    k_y = 0.1
+    k_psi = 0.9
+    k_beta = 0.1
+    k_r = 0.45
     k_ff = 1.0
 
     def _lateral_delta(self, x, y, yaw, vel, v, pts):
@@ -447,10 +446,10 @@ class StateFeedbackDriver(Driver):
 class NonlinearStateFeedbackDriver(Driver):
     """Shared race driver with non linear state-feedback lateral steering."""
 
-    k_y = 0.18
-    k_psi = 1.2
-    k_beta = 0.8
-    k_r = 0.08
+    k_y = 0.1
+    k_psi = 0.9
+    k_beta = 0.1
+    k_r = 0.45
     k_ff = 1.0
 
     def _lateral_delta(self, x, y, yaw, vel, v, pts):
@@ -491,11 +490,11 @@ class NonlinearStateFeedbackDriver(Driver):
 class MPCDriver(Driver):
     """Kinematic-error MPC for lateral path tracking."""
 
-    horizon = 10
-    q_y = 3.0
-    q_psi = 2.0
-    r_delta = 0.08
-    r_rate = 1.5
+    horizon = 15
+    q_y = 0.1
+    q_psi = 0.9
+    r_delta = 0.4
+    r_rate = 10.0
 
     def __init__(self, *args, **kwargs):
         if ca is None:
