@@ -64,6 +64,8 @@ class LidarConfig:
     alpha: float = 0.7          # position gain
     beta: float = 0.25          # velocity gain
     max_miss: int = 4           # frames a track survives without detections (short occlusions)
+    max_miss_static: int = 20   # same for a static object: it does not go anywhere, and losing it
+                                # for a few scans made the driver drop and restart its manoeuvre
     # The centroid of a partly seen object jumps between scans (other faces, occlusion, parts that
     # cluster together or not), which the filter reads as motion. Whether an object moves is decided
     # from its net displacement over the last `static_win` s instead: below v_static it is static,
@@ -245,7 +247,8 @@ class Lidar:
         for a, t in enumerate(self.tracks):
             if a not in used_t:
                 t["miss"] += 1
-        self.tracks = [t for t in self.tracks if t["miss"] <= c.max_miss]
+        self.tracks = [t for t in self.tracks
+                       if t["miss"] <= (c.max_miss_static if t.get("static") else c.max_miss)]
         for b, d in enumerate(dets):
             if b not in used_d:  # new object: assumed static until its motion is observed
                 self.tracks.append(dict(d, id=self.next_id, v=np.zeros(2), v_est=np.zeros(2), static=True,
