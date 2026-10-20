@@ -607,13 +607,16 @@ class Driver:
 
 class StateFeedbackDriver(Driver):
     """Shared race driver with state-feedback lateral steering."""
-    k_y = 0.1
-    k_psi = 0.9
+    k_y = 0.2
+    k_psi = 1.8
     k_beta = 0.1
     k_r = 0.45
     k_ff = 1.0
 
     def _lateral_delta(self, x, y, yaw, vel, v, pts):
+        v_scale = min(v / 40.0, 1.0)
+        k_y = self.k_y * (1.0 - 0.5 * v_scale)
+        k_psi = self.k_psi * (1.0 - 0.5 * v_scale)
         path = self.path
         ref_x, ref_y = pts[0]
         ref_yaw = path.yaw[self.idx]
@@ -628,7 +631,6 @@ class StateFeedbackDriver(Driver):
         right_x, right_y = -math.sin(ref_yaw), math.cos(ref_yaw)
         e_y = right_x * (x - ref_x) + right_y * (y - ref_y)
         e_psi = (yaw - ref_yaw + math.pi) % (2 * math.pi) - math.pi
-
         beta = 0.0
         if v > 4.0:
             beta = (math.atan2(vel.y, vel.x) - yaw + math.pi) % (2 * math.pi) - math.pi
@@ -636,8 +638,8 @@ class StateFeedbackDriver(Driver):
 
         yaw_rate = math.radians(self.car.get_angular_velocity().z)
         delta = (self.k_ff * math.atan(self.L * path.kappa[self.idx])
-                 - self.k_y * e_y
-                 - self.k_psi * e_psi
+                 - k_y * e_y
+                 - k_psi * e_psi
                  - self.k_beta * beta
                  - self.k_r * yaw_rate)
         return delta, beta, alpha
@@ -645,8 +647,8 @@ class StateFeedbackDriver(Driver):
 class NonlinearStateFeedbackDriver(Driver):
     """Shared race driver with non linear state-feedback lateral steering."""
 
-    k_y = 0.1
-    k_psi = 0.9
+    k_y = 0.2
+    k_psi = 1.8
     k_beta = 0.1
     k_r = 0.45
     k_ff = 1.0
@@ -657,6 +659,10 @@ class NonlinearStateFeedbackDriver(Driver):
             """Normalized sinc function: sin(x)/x."""
             return 1.0 if abs(x) < 1e-6 else math.sin(x) / x
 
+        v_scale = min(v / 40.0, 1.0)
+        k_y = self.k_y * (1.0 - 0.5 * v_scale)
+        k_psi = self.k_psi * (1.0 - 0.5 * v_scale)
+
         path = self.path
         ref_x, ref_y = pts[0]
         ref_yaw = path.yaw[self.idx]
@@ -679,8 +685,8 @@ class NonlinearStateFeedbackDriver(Driver):
 
         yaw_rate = math.radians(self.car.get_angular_velocity().z)
         delta = (self.k_ff * math.atan(self.L * path.kappa[self.idx])
-                 - self.k_y * sinc(e_psi) * e_y
-                 - self.k_psi * e_psi
+                 - k_y * sinc(e_psi) * e_y
+                 - k_psi * e_psi
                  - self.k_beta * beta
                  - self.k_r * yaw_rate)
         return delta, beta, alpha
