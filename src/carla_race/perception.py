@@ -64,6 +64,13 @@ class LidarConfig:
     alpha: float = 0.7          # position gain
     beta: float = 0.25          # velocity gain
     max_miss: int = 4           # frames a track survives without detections (short occlusions)
+    # The centroid of a partly seen object jumps between scans (other faces, occlusion, parts that
+    # cluster together or not), which the filter reads as motion. Whether an object moves is decided
+    # from its net displacement over the last `static_win` s instead: below v_static it is static,
+    # and a static object keeps the union of everything seen of it, so it does not shrink when only
+    # a part is visible.
+    v_static: float = 2.0       # m/s
+    static_win: float = 1.0     # s
 
     @property
     def range(self):
@@ -171,15 +178,22 @@ class Lidar:
         top = ndimage.maximum(h, pl, idx)
         dets = []
         for k in np.nonzero(cnt >= c.min_pts)[0]:
-            sc, ec = 0.5 * (s_lo[k] + s_hi[k]), 0.5 * (e_lo[k] + e_hi[k])
-            i = int(np.clip(np.searchsorted(path.s, sc), 0, len(path) - 1))
-            yw = path.yaw[i]
-            ds = sc - path.s[i]
-            xy = path.xy[i] + ds * np.array([math.cos(yw), math.sin(yw)]) + ec * np.array([-math.sin(yw), math.cos(yw)])
-            dets.append(dict(xy=xy, yaw=float(yw), s=(float(s_lo[k]), float(s_hi[k])),
-                             ext=np.array([max(0.5 * (s_hi[k] - s_lo[k]), 0.2), max(0.5 * (e_hi[k] - e_lo[k]), 0.2)]),
-                             z=(float(path.z[i]), float(top[k]))))
+            d = self._box(s_lo[k], s_hi[k], e_lo[k], e_hi[k])
+            d["z"] = (d["z"], float(top[k]))
+            dets.append(d)
         return dets
+
+    def _box(self, s_lo, s_hi, e_lo, e_hi):
+        """Road-aligned box from its extent in the road frame (s along the route, e lateral)."""
+        path = self.path
+        sc, ec = 0.5 * (s_lo + s_hi), 0.5 * (e_lo + e_hi)
+        i = int(np.clip(np.searchsorted(path.s, sc), 0, len(path) - 1))
+        yw = path.yaw[i]
+        ds = sc - path.s[i]
+        xy = path.xy[i] + ds * np.array([math.cos(yw), math.sin(yw)]) + ec * np.array([-math.sin(yw), math.cos(yw)])
+        return dict(xy=xy, yaw=float(yw), s=(float(s_lo), float(s_hi)), e=(float(e_lo), float(e_hi)),
+                    ext=np.array([max(0.5 * (s_hi - s_lo), 0.2), max(0.5 * (e_hi - e_lo), 0.2)]),
+                    z=float(path.z[i]))
 
     # ---------- tracking ----------
     def update(self, frame, ego_idx):
@@ -210,14 +224,31 @@ class Lidar:
             r = d["xy"] - t["xy"]
             t["xy"] = t["xy"] + c.alpha * r
             if dt > 0:
-                t["v"] = t["v"] + c.beta / dt * r
-            t.update(yaw=d["yaw"], s=d["s"], ext=d["ext"], z=d["z"], hits=t["hits"] + 1, miss=0)
+                t["v_est"] = t["v_est"] + c.beta / dt * r
+            t.update(z=d["z"], hits=t["hits"] + 1, miss=0)
+            hist = t["hist"]
+            hist.append((stamp, d["xy"]))
+            while len(hist) > 2 and stamp - hist[1][0] >= c.static_win:
+                hist.pop(0)
+            span = stamp - hist[0][0]
+            static = t["static"]  # new objects are static until their motion is observed
+            if span >= 0.3:
+                static = float(np.hypot(*(d["xy"] - hist[0][1]))) / span < c.v_static
+            t["v"] = np.zeros(2) if static else t["v_est"]
+            if static and t["static"]:  # grow the box with what is seen now
+                box = self._box(min(t["s"][0], d["s"][0]), max(t["s"][1], d["s"][1]),
+                                min(t["e"][0], d["e"][0]), max(t["e"][1], d["e"][1]))
+                t.update(xy=box["xy"], yaw=box["yaw"], s=box["s"], e=box["e"], ext=box["ext"])
+            else:
+                t.update(yaw=d["yaw"], s=d["s"], e=d["e"], ext=d["ext"])
+            t["static"] = static
         for a, t in enumerate(self.tracks):
             if a not in used_t:
                 t["miss"] += 1
         self.tracks = [t for t in self.tracks if t["miss"] <= c.max_miss]
         for b, d in enumerate(dets):
             if b not in used_d:  # new object: assumed static until its motion is observed
-                self.tracks.append(dict(d, id=self.next_id, v=np.zeros(2), hits=1, miss=0))
+                self.tracks.append(dict(d, id=self.next_id, v=np.zeros(2), v_est=np.zeros(2), static=True,
+                                        hist=[(stamp, d["xy"])], hits=1, miss=0))
                 self.next_id += 1
         return [t for t in self.tracks if t["hits"] >= 2]

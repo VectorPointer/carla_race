@@ -4,7 +4,8 @@ Recording is switched on and off during the race (key T in race.py), so only the
 interest are saved; each one is a numbered segment (column `seg`, and `segments` in meta.json).
 The run directory is created the first time recording starts. One directory per run with:
   meta.json     arguments, driver/LiDAR parameters, vehicles and their limits, props, results
-  path.npz      route: s, xy, z, yaw, kappa, lateral bounds and the initial speed profile
+  path.npz      route: s, xy, z, yaw, kappa, lateral bounds and each car's speed profile
+                (v_ref_<car>, as planned when recording starts; the live one is in cars.csv)
   cars.csv      state and commands of every car at every step
   tracks.csv    objects perceived by each car (LiDAR tracks), at `track_hz`
   truth.csv     ground-truth pose of every vehicle, at `track_hz`. FOR EVALUATION ONLY: the
@@ -47,12 +48,13 @@ class Telemetry:
         self._files = []
         self.prev = {}  # per car: last mode, replan count, logged collisions
 
-    def _open(self):
+    def _open(self, racers):
         self.dir = os.path.join(self.root, self.name)
         os.makedirs(self.dir, exist_ok=True)
         p = self.path
+        v_ref = {f"v_ref_{r.name}": r.drv.v_ref for r in racers if r.drv is not None}
         np.savez_compressed(os.path.join(self.dir, "path.npz"), s=p.s, xy=p.xy, z=p.z, yaw=p.yaw,
-                            kappa=p.kappa, rel_lo=p.rel_lo, rel_hi=p.rel_hi, v_ref=p.v_ref)
+                            kappa=p.kappa, rel_lo=p.rel_lo, rel_hi=p.rel_hi, **v_ref)
         self.cars = self._csv("cars.csv", CAR_COLS)
         self.tracks = self._csv("tracks.csv", TRACK_COLS)
         self.truth = self._csv("truth.csv", TRUTH_COLS)
@@ -64,7 +66,7 @@ class Telemetry:
         if self.recording:
             return
         if self.dir is None:
-            self._open()
+            self._open(racers)
         self.seg += 1
         self.recording = True
         for r in racers:  # do not log what happened while not recording
@@ -174,6 +176,9 @@ class Telemetry:
         pv["hits"] = len(r.col_events)
         if r.t_finish is not None:
             self.event(t, r.name, "finish", time=_num(r.t_finish))
+            pv["done"] = True
+        elif r.dnf:
+            self.event(t, r.name, "dnf", reason="stalled", s=_num(drv.path.s[i]))
             pv["done"] = True
         if slow:
             for o in drv.seen:

@@ -19,6 +19,7 @@ from race import (  # noqa: E402
     DT,
     PARAMS_FILE,
     RUNS_DIR,
+    STALL_TIME,
     Video,
     grid,
     rearmost,
@@ -46,6 +47,8 @@ def main():
     ap.add_argument("--set", action="append", default=[], help="override a parameter: name=value")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--max-time", type=float, default=600.0)
+    ap.add_argument("--stall-time", type=float, default=STALL_TIME,
+                    help="end the run when a car stays in the same spot for this many simulated seconds (0 = never)")
     ap.add_argument("--dt", type=float, default=DT, help="simulation step in seconds (default 0.05)")
     ap.add_argument("--path", default=None, help="reuse a path.npz from a previous run (skips planning)")
     ap.add_argument("--path-limit", type=float, default=None, help="finish line at this many metres (short test)")
@@ -81,7 +84,7 @@ def main():
         driver_cls = {"pursuit": Driver, "state": StateFeedbackDriver,
                   "nonlinear": NonlinearStateFeedbackDriver, "mpc": MPCDriver}[args.driver]
         racers += spawn_racers(world, args.racers, cars, slots, None, params,
-                               [driver_cls] * args.racers, dt=args.dt)
+                               [driver_cls] * args.racers, dt=args.dt, stall_time=args.stall_time)
         if args.path:
             path = Path.from_npz(args.path)  # fast: reuse the route of a previous run
         else:
@@ -114,11 +117,11 @@ def main():
             vw, vh = (int(x) for x in args.video_size.lower().split("x"))
             video = Video(args.video, world, racers[-1].car, w=vw, h=vh, fps=args.video_fps)
         t, wall = 0.0, time.time()
-        while t < args.max_time and not all(r.t_finish is not None for r in racers):
+        while t < args.max_time and not all(r.done for r in racers) and not any(r.dnf for r in racers):
             frame = world.tick()
             t += args.dt
             for r in racers:
-                if r.t_finish is None:
+                if not r.done:
                     r.step(t, frame)
                     d = r.drv.dbg
                     if d and r.drv.idx > 20:
@@ -126,6 +129,9 @@ def main():
                         r.beta_max = max(r.beta_max, abs(d["beta"]))
             if tel:
                 tel.step(t, frame, racers, world, truth)
+        stuck = [r.name for r in racers if r.dnf]
+        if stuck:
+            print(f"{', '.join(stuck)} stuck in the same spot for {args.stall_time:.0f} s: run stopped at t={t:.1f} s")
         res = []
         for r in racers:
             res.append(dict(name=r.name, car=cars[racers.index(r) % len(cars)], length=float(path.s[-1]),
@@ -134,7 +140,7 @@ def main():
                             beta_max=np.degrees(r.beta_max), a_lat=r.drv.a_lat, brk=r.drv.brake_decel))
             x = res[-1]
             print(f"{x['name']} {x['car']}: "
-                  f"{'t=%.1f s' % x['t'] if x['t'] else 'DNF %.0f m' % x['progress']} / {x['length']:.0f} m, "
+                  f"{'t=%.1f s' % x['t'] if x['t'] else 'DNF%s %.0f m' % (' (stuck)' if r.dnf else '', x['progress'])} / {x['length']:.0f} m, "
                   f"vmax {x['vmax']:.0f}, collisions {x['hits']} {x['hit_types']}, off-band {x['out_max']:.2f} m, "
                   f"beta {x['beta_max']:.1f} deg, a_lat {x['a_lat']:.1f}, braking {x['brk']:.1f}")
         print(f"(simulated in {time.time() - wall:.0f} s wall time)")

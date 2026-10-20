@@ -6,6 +6,7 @@ Keys (with focus on the pygame window, as in manual_control.py):
   + / -      speed up / slow down the simulation (x0.1 ... x8, and "max")
   L          show / hide the trajectories in the pygame window
   K          show / hide the trajectories in the CARLA server window (debug lines, off by default)
+  A          show / hide the A* route nodes (waypoints the planner consumes; yellow = junction)
   S          show / hide what the selected car perceives with its LiDARs (point cloud, detected
              objects as 3D boxes with their predicted motion, top-down radar with each field of view)
   M          autonomous / manual driving of the selected car
@@ -32,6 +33,8 @@ from carla_race.planner import long_route, plan
 from carla_race.telemetry import Telemetry
 
 DT = 0.05
+STALL_TIME = 20.0    # s of simulation in the same spot after which a car is stuck and the run ends
+STALL_RADIUS = 3.0   # m
 SPEEDS = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, float("inf")]
 PARAMS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "params.json")
 RUNS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runs")
@@ -155,6 +158,8 @@ OVERLAY_ALPHA = 90   # transparency of the trajectories drawn over the pygame ca
 SENSOR_COLORS = {"threat": (255, 40, 40), "avoided": (255, 150, 0), "side": (230, 230, 40), "tracked": (0, 210, 255)}
 BOX_EDGES = [(i, j) for i in range(8) for j in range(i + 1, 8) if bin(i ^ j).count("1") == 1]
 PREDICT_T = 3.0      # s, horizon of the constant-velocity prediction drawn for each object
+NODE_COLORS = {False: (255, 0, 255), True: (255, 220, 0)}  # A* route nodes: road / junction
+NODE_RADIUS = 120.0  # m, only the A* nodes around the selected car are drawn
 
 
 def sensor_status(drv, o):
@@ -201,7 +206,7 @@ def draw_world_line(world, pts, color, thickness, life_time):
 
 
 class Racer:
-    def __init__(self, world, name, bp_id, spawn, path, params, driver_cls=Driver, dt=DT):
+    def __init__(self, world, name, bp_id, spawn, path, params, driver_cls=Driver, dt=DT, stall_time=STALL_TIME):
         bpl = world.get_blueprint_library()
         bp = bpl.find(bp_id)
         if bp.has_attribute("color"):
@@ -219,6 +224,9 @@ class Racer:
         self.driver_cls = driver_cls
         self.path, self.world, self.params = path, world, params
         self.drv, self.t_finish, self.vmax = None, None, 0.0
+        # A car that stays within STALL_RADIUS m of the same spot for `stall_time` s of simulation
+        # (0 = never) is stuck for good: it is out (DNF) and the whole run ends.
+        self.stall_time, self.dnf, self.anchor, self.t_anchor = stall_time, False, None, 0.0
         self.manual = None  # carla.VehicleControl while a human drives, None = autonomous
         self.last_ctl = None
         self.dt = dt
@@ -265,8 +273,26 @@ class Racer:
         c.hand_brake = bool(keys[pygame.K_b])
         return c
 
+    @property
+    def done(self):
+        """Finished or out of the race."""
+        return self.t_finish is not None or self.dnf
+
+    def _stalled(self, t):
+        """True when the car has not left a STALL_RADIUS circle in `stall_time` s (manual driving
+        does not count: the human may stop on purpose)."""
+        xy = self.drv.pose[:2]
+        if (self.anchor is None or self.manual is not None
+                or math.hypot(xy[0] - self.anchor[0], xy[1] - self.anchor[1]) > STALL_RADIUS):
+            self.anchor, self.t_anchor = xy, t
+        return bool(self.stall_time) and t - self.t_anchor > self.stall_time
+
     def step(self, t, frame=None, keys=None):
-        if self.t_finish is not None:
+        if self.done:
+            return
+        if self._stalled(t):
+            self.dnf = True
+            self.destroy()
             return
         if self.manual is not None:
             done = self.drv.perceive(frame)
@@ -288,7 +314,7 @@ class Racer:
                 a.destroy()
 
 
-def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None, dt=DT):
+def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None, dt=DT, stall_time=STALL_TIME):
     """Spawn `n` racers, skipping grid slots occupied by leftovers from a previous run."""
     driver_classes = driver_classes or [Driver] * n
     racers, slots = [], iter(slots)
@@ -297,7 +323,7 @@ def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None, dt
         for tf in slots:
             try:
                 racers.append(Racer(world, name, car_ids[i % len(car_ids)], tf, path, params,
-                                    driver_cls=driver_classes[i], dt=dt))
+                                    driver_cls=driver_classes[i], dt=dt, stall_time=stall_time))
                 break
             except RuntimeError as e:
                 print(f"  {e}; trying the next grid slot")
@@ -394,7 +420,7 @@ class View:
 
     def draw(self, lines, overlays=(), radar=None, points=()):
         """HUD text plus 3D polylines `overlays` = [(points (N, 3), rgb, width, alpha), ...], 3D point
-        sets `points` = [(points (N, 3), rgba), ...] and an optional top-down sensor panel
+        sets `points` = [(points (N, 3), rgba[, size px]), ...] and an optional top-down sensor panel
         `radar` = (driver, rgb)."""
         frame = self.frame
         if frame is not None:
@@ -404,7 +430,8 @@ class View:
                 if len(pts) > 1:
                     for run in self._project(frame[1], pts):
                         pygame.draw.lines(layer, (*color, alpha), False, run, width)
-            for pts, rgba in points:
+            for pts, rgba, *size in points:
+                sz = size[0] if size else 2
                 if len(pts):
                     c = frame[1] @ np.column_stack([pts, np.ones(len(pts))]).T
                     ok = c[0] > 0.5
@@ -412,7 +439,7 @@ class View:
                     v = (-self.f * c[2, ok] / c[0, ok] + self.h / 2).astype(int)
                     inside = (u >= 0) & (u < self.w - 1) & (v >= 0) & (v < self.h - 1)
                     for x, y in zip(u[inside], v[inside]):
-                        layer.fill(rgba, (x, y, 2, 2))
+                        layer.fill(rgba, (x - sz // 2, y - sz // 2, sz, sz))
             self.display.blit(layer, (0, 0))
         else:
             self.display.fill((0, 0, 0))
@@ -500,6 +527,8 @@ def main():
     ap.add_argument("--max-time", type=float, default=900.0)
     ap.add_argument("--telemetry", default=RUNS_DIR, help="directory for the run telemetry")
     ap.add_argument("--no-telemetry", action="store_true", help="disable telemetry (T does nothing)")
+    ap.add_argument("--stall-time", type=float, default=STALL_TIME,
+                    help="end the race when a car stays in the same spot for this many simulated seconds (0 = never)")
     ap.add_argument("--record", action="store_true", help="record telemetry from the start (else press T)")
     args = ap.parse_args()
     rng = random.Random(args.seed)
@@ -527,11 +556,16 @@ def main():
         t_plan = time.time()
         slots = grid(world, a, args.racers + 4)  # spares in case a slot is occupied
         driver_classes = (DRIVER_CLASSES + [Driver] * args.racers)[:args.racers]
-        racers += spawn_racers(world, args.racers, CARS, slots, None, params, driver_classes)
+        racers += spawn_racers(world, args.racers, CARS, slots, None, params, driver_classes,
+                               stall_time=args.stall_time)
         # Plan from the rearmost car actually spawned, so every grid slot is on the route.
         back = rearmost([r.spawn for r in racers], a)
         route = long_route(world, back.location, args.length, rng)
         path = plan(world, route, params)
+        # A* route nodes as fed to the planner (for the A key)
+        nodes = np.array([[wp.transform.location.x, wp.transform.location.y, wp.transform.location.z + 0.4]
+                          for wp, _ in route])
+        node_junc = np.array([wp.is_junction for wp, _ in route])
         for r in racers:
             r.path = path
         print(f"Route: {path.s[-1]:.0f} m (planned in {time.time() - t_plan:.1f} s)")
@@ -559,6 +593,7 @@ def main():
             carla.Rotation(pitch=-55, yaw=a.rotation.yaw)))
         view = View(world, w, h)
         sel, follow, paused, show_lines, world_lines, show_sensors = 0, False, False, True, False, True
+        show_nodes = False
         racing_line = np.column_stack([path.xy, path.z + 0.15])
         speed_i = min(range(len(SPEEDS)), key=lambda i: abs(SPEEDS[i] - args.speed))
         view.attach(racers[sel].car)
@@ -577,12 +612,12 @@ def main():
                         follow = not follow
                     elif k == pygame.K_t and tel:
                         tel.toggle(t, racers)
-                    elif k == pygame.K_m and racers[sel].t_finish is None:
+                    elif k == pygame.K_m and not racers[sel].done:
                         racers[sel].set_manual(racers[sel].manual is None)
                     elif k == pygame.K_r and racers[sel].manual is not None:
                         racers[sel].manual.reverse = not racers[sel].manual.reverse
                     elif k == pygame.K_TAB:
-                        alive = [i for i, r in enumerate(racers) if r.t_finish is None]
+                        alive = [i for i, r in enumerate(racers) if not r.done]
                         if alive:
                             racers[sel].set_manual(False)
                             sel = next((i for i in alive if i > sel), alive[0])
@@ -599,6 +634,8 @@ def main():
                         world_lines = not world_lines
                     elif k == pygame.K_s:
                         show_sensors = not show_sensors
+                    elif k == pygame.K_a:
+                        show_nodes = not show_nodes
 
             if not paused:
                 frame = world.tick()
@@ -608,8 +645,8 @@ def main():
                     r.step(t, frame, keys if i == sel else None)
                 if tel:
                     tel.step(t, frame, racers, world, truth)
-            if racers[sel].t_finish is not None:  # selected car finished: switch to one still racing
-                alive = [i for i, r in enumerate(racers) if r.t_finish is None]
+            if racers[sel].done:  # selected car finished: switch to one still racing
+                alive = [i for i, r in enumerate(racers) if not r.done]
                 if alive:
                     sel = alive[0]
                     view.attach(racers[sel].car)
@@ -622,15 +659,26 @@ def main():
                 i0 = cur.drv.idx
                 overlays.append((racing_line[i0:i0 + 250], LINE_GRAY, 1, PATH_ALPHA))
                 for r in racers:
-                    if r.t_finish is None and len(r.drv.plan_pts) > 1:
+                    if not r.done and len(r.drv.plan_pts) > 1:
                         overlays.append((plan_points(r), COLORS.get(r.name, (240, 240, 240)), 2, OVERLAY_ALPHA))
             if show_sensors:
                 overlays += sensor_overlays(cur.drv)
+            points = []
+            if show_nodes:
+                px, py = cur.drv.pose[:2]
+                near = np.hypot(nodes[:, 0] - px, nodes[:, 1] - py) < NODE_RADIUS
+                for junc, col in NODE_COLORS.items():
+                    points.append((nodes[near & (node_junc == junc)], (*col, 255), 5))
+                if world_lines and not paused:
+                    for p, junc in zip(nodes[near], node_junc[near]):
+                        world.debug.draw_point(carla.Location(*map(float, p)), size=0.08,
+                                               color=carla.Color(*(int(c * WORLD_DIM) for c in NODE_COLORS[junc])),
+                                               life_time=1.5 * DT)
             if world_lines and not paused:  # server window: short-lived lines, redrawn every tick
                 i0 = cur.drv.idx
                 draw_world_line(world, racing_line[i0:i0 + 200:8], (60, 60, 60), 0.02, 1.5 * DT)
                 for r in racers:
-                    if r.t_finish is None and len(r.drv.plan_pts) > 1:
+                    if not r.done and len(r.drv.plan_pts) > 1:
                         draw_world_line(world, plan_points(r, 6), COLORS.get(r.name, (240, 240, 240)),
                                         0.03, 1.5 * DT)
 
@@ -638,6 +686,7 @@ def main():
             sp = SPEEDS[speed_i]
             mode = d.get("mode", "race")
             lines = [f"{cur.name} ({cur.car.type_id.split('.', 1)[1]})   [TAB switch]",
+                     f"controller: {type(cur.drv).__name__}",
                      f"driving: {'MANUAL' + (' (R)' if cur.manual.reverse else '') if cur.manual else 'autonomous'}"
                      f"{'  reversing out' if mode == 'reverse' else ''}   [M]",
                      "telemetry: " + ("disabled" if tel is None else
@@ -650,18 +699,24 @@ def main():
                      f"est. grip {d.get('a_lat', 0):4.1f} m/s2  slip {abs(d.get('beta', 0)) * 57.3:4.1f} deg",
                      f"CARLA camera: {'follow car' if follow else 'free'}   [C]",
                      f"trajectories: window {'on' if show_lines else 'off'} [L]  CARLA {'on' if world_lines else 'off'} [K]",
+                     f"A* nodes: {'on' if show_nodes else 'off'} [A]",
                      f"sensors: {len(cur.drv.seen)} objects, {len(cur.drv.threats)} threats   "
                      f"[S {'on' if show_sensors else 'off'}]"]
             for r in sorted(racers, key=lambda r: -(r.drv.idx if r.t_finish is None else 1e9 - r.t_finish)):
-                st = f"FINISH {r.t_finish:.1f} s" if r.t_finish is not None else f"{path.s[r.drv.idx]:.0f} m"
+                st = (f"FINISH {r.t_finish:.1f} s" if r.t_finish is not None else
+                      f"DNF (stuck) {path.s[r.drv.idx]:.0f} m" if r.dnf else f"{path.s[r.drv.idx]:.0f} m")
                 lines.append(f"  {r.name}: {st}   collisions {len(r.hits)}")
             if show_sensors:
                 view.draw(lines, overlays, (cur.drv, COLORS.get(cur.name, (240, 240, 240))),
-                          [(cur.drv.lidar.hits, (255, 255, 255, 200))])
+                          [(cur.drv.lidar.hits, (255, 255, 255, 200))] + points)
             else:
-                view.draw(lines, overlays)
+                view.draw(lines, overlays, points=points)
 
-            if all(r.t_finish is not None for r in racers) or t > args.max_time:
+            if all(r.done for r in racers) or t > args.max_time:
+                break
+            stuck = [r.name for r in racers if r.dnf]
+            if stuck:
+                print(f"{', '.join(stuck)} stuck in the same spot for {args.stall_time:.0f} s: race stopped")
                 break
             if not paused and sp != float("inf"):
                 time.sleep(max(0.0, DT / sp - (time.time() - wall)))
@@ -669,7 +724,7 @@ def main():
         print("Results:")
         for r in racers:
             res = f"FINISHED in {r.t_finish:.1f} s, avg {path.s[-1] / r.t_finish * 3.6:.0f} km/h" \
-                if r.t_finish else "did not finish"
+                if r.t_finish else "STUCK (race stopped)" if r.dnf else "did not finish"
             print(f"  {r.name}: {res}, vmax {r.vmax * 3.6:.0f} km/h, collisions {len(r.hits)} {r.hits[:3]}")
     finally:
         out = tel.close(t, racers) if tel else None

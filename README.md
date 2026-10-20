@@ -26,6 +26,7 @@ Keys in the pygame window:
 - `+`/`-` simulation speed (x0.1 … x8, max)
 - `L` trajectories in the window
 - `K` trajectories in CARLA,
+- `A` A* route nodes (magenta, yellow in junctions)
 - `S` sensors
 - `M` autonomous/manual
 - `T` record telemetry
@@ -66,7 +67,7 @@ time recording starts:
 | file | content |
 |---|---|
 | `meta.json` | arguments, driver and LiDAR parameters, vehicles and limits, props, segments, results |
-| `path.npz` | route (s, xy, z, yaw, curvature, lateral bounds) and the initial speed profile |
+| `path.npz` | route (s, xy, z, yaw, curvature, lateral bounds) and the speed profile of each car |
 | `cars.csv` | state and commands of every car at every step (20 Hz) |
 | `tracks.csv` | objects perceived by each car's LiDARs (10 Hz) |
 | `truth.csv` | real pose of every vehicle (10 Hz), for evaluation only: the drivers never read it |
@@ -79,7 +80,18 @@ time recording starts:
 python3 scripts/bench.py --start 10 --length 3000 --racers 1 --obstacles 0
 ```
 Runs the race without a window as fast as the server allows and prints time, top speed,
-collisions and how far each car left the road band.
+collisions and how far each car left the road band. A car that stays in the same spot for
+`--stall-time` simulated seconds (default 20) ends the run.
+
+### Analysis of a recorded run (`analysis/`)
+```bash
+python3 analysis/analyze_run.py runs/<name> [--car car1]          # summary + report_<car>.png
+python3 analysis/plot_stretch.py runs/<name> --s0 840 --s1 960    # close-up of one stretch
+```
+`analyze_run.py` prints where time is lost against the speed profile and why (obstacle, braking
+with nothing ahead, sliding, leaving the band), collisions and tracking error, and saves a figure
+with the map coloured by speed and the signals along the route. `plot_stretch.py` draws the road
+band, edges, racing line and the cars' positions in one stretch.
 
 The setup is done once per terminal. After that you can run any Python script
 of the project with `python3`, and the `carla` module will be available.
