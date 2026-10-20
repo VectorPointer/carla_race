@@ -696,8 +696,8 @@ class MPCDriver(Driver):
     slack). The acceleration is converted to pedals in Driver.step.
     """
 
-    horizon = 20       # steps
-    mpc_dt = 0.1       # s per step: 2 s of preview, enough to anticipate braking zones
+    horizon = 15       # steps
+    mpc_dt = 0.1       # s per step: 1.5 s of preview at a lower solve cost
     q_y = 0.1
     q_psi = 0.9
     r_delta = 0.4
@@ -710,81 +710,102 @@ class MPCDriver(Driver):
     def __init__(self, *args, **kwargs):
         if ca is None:
             raise RuntimeError("MPCDriver requires CasADi; install it in the CARLA Python environment")
+        self.dt = kwargs.get("dt", 0.05)
         super().__init__(*args, **kwargs)
         self._build_mpc()
 
     def _build_mpc(self):
-        n, dt, L = self.horizon, self.mpc_dt, self.L
-        x0 = ca.SX.sym("x0", 3)
-        kappa, vref = ca.SX.sym("kappa", n), ca.SX.sym("vref", n + 1)
-        prev = ca.SX.sym("prev", 2)  # previous delta and a
-        a_lat = ca.SX.sym("a_lat")
-        z = ca.SX.sym("z", 3 * n)    # [delta(n), a(n), slack(n)]
-        delta, acc, slack = z[:n], z[n:2 * n], z[2 * n:]
-        state, cost, g = x0, 0, []
+        n = self.horizon
+        self._mpc_x0 = ca.SX.sym("x0", 2)
+        self._mpc_v = ca.SX.sym("v")
+        self._mpc_kappa = ca.SX.sym("kappa", n)
+        self._mpc_prev = ca.SX.sym("prev_delta")
+        # 1. Definimos los pesos como parámetros simbólicos
+        self._mpc_weights = ca.SX.sym("weights", 4)  # [q_y, q_psi, r_delta, r_rate]
+        q_y, q_psi, r_delta, r_rate = (
+            self._mpc_weights[0],
+            self._mpc_weights[1],
+            self._mpc_weights[2],
+            self._mpc_weights[3],
+        )
+
+        controls = ca.SX.sym("delta", n)
+        state = self._mpc_x0
+        cost = 0
+        dt = self.mpc_dt
+
         for i in range(n):
-            ey, epsi, v = state[0], state[1], state[2]
-            cost += self.q_y * ey ** 2 + self.q_psi * epsi ** 2 + self.q_v * (v - vref[i]) ** 2
-            cost += self.r_delta * delta[i] ** 2 + self.r_a * acc[i] ** 2 + self.q_slack * slack[i] ** 2
-            pd = prev[0] if i == 0 else delta[i - 1]
-            pa = prev[1] if i == 0 else acc[i - 1]
-            cost += self.r_rate * (delta[i] - pd) ** 2 + self.r_da * (acc[i] - pa) ** 2
+            delta = controls[i]
+            ey, epsi = state[0], state[1]
+            cost += q_y * ey ** 2 + q_psi * epsi ** 2
+            cost += r_delta * delta ** 2
+            previous = self._mpc_prev if i == 0 else controls[i - 1]
+            cost += r_rate * (delta - previous) ** 2
             state = ca.vertcat(
-                ey + dt * v * ca.sin(epsi),
-                epsi + dt * (v / L * ca.tan(delta[i]) - kappa[i] * v),
-                v + dt * acc[i],
+                ey + dt * self._mpc_v * ca.sin(epsi),
+                epsi + dt * (self._mpc_v / self.L * ca.tan(delta) - self._mpc_kappa[i] * self._mpc_v),
             )
-            # (v^2 tan(delta) / L)^2 <= (a_lat + slack)^2
-            g.append((state[2] ** 2 * ca.tan(delta[i]) / L) ** 2 - (a_lat + slack[i]) ** 2)
-        cost += self.q_y * state[0] ** 2 + self.q_psi * state[1] ** 2 + self.q_v * (state[2] - vref[n]) ** 2
-        p = ca.vertcat(x0, kappa, vref, prev, a_lat)
-        self._mpc_solver = ca.nlpsol("mpc", "ipopt", {"x": z, "p": p, "f": cost, "g": ca.vertcat(*g)}, {
+
+        cost += q_y * state[0] ** 2 + q_psi * state[1] ** 2
+
+        # 2. Añadimos self._mpc_weights al vector de parámetros 'p'
+        p_vector = ca.vertcat(
+            self._mpc_x0,
+            self._mpc_v,
+            self._mpc_kappa,
+            self._mpc_prev,
+            self._mpc_weights
+        )
+
+        nlp = {"x": controls, "p": p_vector, "f": cost}
+
+        self._mpc_solver = ca.nlpsol("mpc", "ipopt", nlp, {
             "ipopt.print_level": 0,
             "print_time": 0,
-            "ipopt.max_iter": 40,
-            "ipopt.sb": "yes",
+            "ipopt.max_iter": 12,
         })
-        self._mpc_last = np.zeros(3 * n)
+        self._mpc_last = np.zeros(n)
 
     def _lateral_delta(self, x, y, yaw, vel, v, pts):
-        path, n = self.path, self.horizon
+        path = self.path
         ref_x, ref_y = pts[0]
         ref_yaw = path.yaw[self.idx]
         right_x, right_y = -math.sin(ref_yaw), math.cos(ref_yaw)
         e_y = right_x * (x - ref_x) + right_y * (y - ref_y)
         e_psi = (yaw - ref_yaw + math.pi) % (2 * math.pi) - math.pi
-        vm = max(v, 1.0)
-        # path ahead sampled at the distances the car is expected to cover
-        sample_s = path.s[self.idx] + np.arange(n + 1) * vm * self.mpc_dt
-        kappa = np.interp(sample_s[:n], path.s, path.kappa)
-        vref = np.minimum(np.interp(sample_s, path.s, self.v_ref), self.v_cap)
+
+        sample_s = path.s[self.idx] + np.arange(self.horizon) * max(v, 3.0) * self.mpc_dt
+        kappa = np.interp(sample_s, path.s, path.kappa)
+
         delta_limit = self.max_steer * self.lim.steer_factor(v)
-        a_min, a_max = -self.brake_decel, float(self._accel(v))
-        prev = np.array([self._mpc_last[0], self._mpc_last[n]])
-        p = np.concatenate(([e_y, e_psi, v], kappa, vref, prev, [self.a_lat]))
-        n3 = np.full(n, np.inf)
+        previous = float(self._mpc_last[0])
+
+        # Seleccionar pesos según el tramo / velocidad
+        if v > 12.0:  # Tramo rápido (Autopista)
+            weights = [0.8, 1.8, 0.15, 8.0]     # [q_y, q_psi, r_delta, r_rate]
+        else:         # Tramo lento / Esquiva de obstáculos
+            weights = [1.5, 2.5, 0.15, 8.0]
+
+        # Concatenar todos los parámetros numéricos en el mismo orden que en _build_mpc
+        p = np.concatenate(([e_y, e_psi, max(v, 0.1)], kappa, [previous], weights))
+
         try:
-            res = self._mpc_solver(
-                x0=self._mpc_last, p=p,
-                lbx=np.concatenate([np.full(n, -delta_limit), np.full(n, a_min), np.zeros(n)]),
-                ubx=np.concatenate([np.full(n, delta_limit), np.full(n, a_max), n3]),
-                lbg=-np.inf, ubg=0.0,
+            result = self._mpc_solver(
+                x0=self._mpc_last,
+                p=p,
+                lbx=-delta_limit,
+                ubx=delta_limit,
             )
-            z = np.asarray(res["x"]).reshape(-1)
-            ok = self._mpc_solver.stats()["success"]
+            sequence = np.asarray(result["x"]).reshape(-1)
+            self._mpc_last = np.concatenate((sequence[1:], [sequence[-1]]))
+            delta = float(sequence[0])
         except RuntimeError:
-            ok = False
-        if ok:
-            # warm start: shift every block one step
-            self._mpc_last = np.concatenate([np.append(z[1:n], z[n - 1]), np.append(z[n + 1:2 * n], z[2 * n - 1]),
-                                             np.append(z[2 * n + 1:], z[-1])])
-            delta, self.accel_cmd = float(z[0]), float(z[n])
-        else:  # solver failed: keep the last steering and fall back to the default speed control
-            self._mpc_last = np.zeros(3 * n)
-            delta = float(prev[0])
+            delta = previous
+
         alpha = math.atan2(pts[min(len(pts) - 1, 1), 1] - y, pts[min(len(pts) - 1, 1), 0] - x) - yaw
         alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
         beta = 0.0
         if v > 4.0:
             beta = (math.atan2(vel.y, vel.x) - yaw + math.pi) % (2 * math.pi) - math.pi
+
         return delta, beta, alpha
