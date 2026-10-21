@@ -100,11 +100,7 @@ def spawn_traffic(world, tm, n, exclude, rng):
 
 
 def spawn_obstacles(world, path, n, rng, life_time):
-    """Static barricades across the racing line, spread along the route.
-
-    Each barricade blocks the line with two barriers placed across the road and leaves a gap on
-    the side with more room, so the cars have to swerve. They are marked with a red debug point.
-    """
+    """Static barricades across the racing line, spread along the route."""
     bpl = world.get_blueprint_library()
     barrier, cone = bpl.find("static.prop.streetbarrier"), bpl.find("static.prop.constructioncone")
     wmap, props, placed = world.get_map(), [], []
@@ -119,7 +115,7 @@ def spawn_obstacles(world, path, n, rng, life_time):
         room_l, room_r = -path.rel_lo[i], path.rel_hi[i]
         if max(room_l, room_r) < need:
             continue
-        gap_dir = 1.0 if room_r >= room_l else -1.0  # +1: gap on the right
+        gap_dir = 1.0 if room_r >= room_l else -1.0
         yaw = path.yaw[i]
         u = (-np.sin(yaw), np.cos(yaw))
         for off, bp in ((-0.65 * gap_dir, barrier), (-1.95 * gap_dir, barrier), (0.75 * gap_dir, cone)):
@@ -212,45 +208,36 @@ def draw_world_line(world, pts, color, thickness, life_time):
                               thickness=thickness, color=col, life_time=life_time)
 
 
-class Video:
-    """Headless MP4 recorder attached to a vehicle (used by bench.py --video)."""
+class GridRecorder:
+    """Records the entire Pygame display surface straight to an MP4 video using FFmpeg."""
 
-    def __init__(self, fname, world, car, w=640, h=360, fps=5.0):
-        self.w, self.h, self.period = w, h, 1.0 / max(fps, 0.1)
-        self._last_ts = -math.inf
+    def __init__(self, fname, w=1280, h=720, fps=20.0):
+        self.w, self.h = w, h
         os.makedirs(os.path.dirname(os.path.abspath(fname)), exist_ok=True)
         self.proc = subprocess.Popen(
             ["ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo", "-s", f"{w}x{h}",
-             "-pix_fmt", "bgr24", "-r", str(fps), "-i", "-", "-an", "-vcodec", "libx264",
-             "-pix_fmt", "yuv420p", "-loglevel", "error", fname],
+             "-pix_fmt", "rgb24", "-r", str(fps), "-i", "-", "-an", "-vcodec", "libx264",
+             "-pix_fmt", "yuv420p", "-preset", "veryfast", "-loglevel", "error", fname],
             stdin=subprocess.PIPE,
         )
-        bp = world.get_blueprint_library().find("sensor.camera.rgb")
-        bp.set_attribute("image_size_x", str(w))
-        bp.set_attribute("image_size_y", str(h))
-        ext = car.bounding_box.extent
-        tf = carla.Transform(carla.Location(x=-2.5 * ext.x, z=3.0 * ext.z), carla.Rotation(pitch=-8.0))
-        self.cam = world.spawn_actor(bp, tf, attach_to=car, attachment_type=carla.AttachmentType.SpringArmGhost)
-        self.cam.listen(self._on_image)
+        print(f"Started grid video recording: {fname}")
 
-    def _on_image(self, image):
-        if image.timestamp - self._last_ts + 1e-4 < self.period:
-            return
-        self._last_ts = image.timestamp
-        if self.proc.stdin:
-            a = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
+    def capture(self, display_surface):
+        if self.proc and self.proc.stdin:
+            # Convert Pygame surface to raw RGB byte array
+            frame_bytes = pygame.image.tostring(display_surface, "RGB")
             try:
-                self.proc.stdin.write(np.ascontiguousarray(a[:, :, :3]).tobytes())
+                self.proc.stdin.write(frame_bytes)
             except BrokenPipeError:
                 pass
 
     def close(self):
-        if self.cam and self.cam.is_alive:
-            self.cam.stop()
-            self.cam.destroy()
-        if self.proc.stdin:
-            self.proc.stdin.close()
-        self.proc.wait()
+        if self.proc:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            self.proc.wait()
+            print("Grid video recording saved.")
+            self.proc = None
 
 
 class Racer:
@@ -263,7 +250,7 @@ class Racer:
         self.name, self.car = name, world.try_spawn_actor(bp, spawn)
         if self.car is None:
             raise RuntimeError(f"{name}: spawn point occupied (a previous run may have left actors behind)")
-        self.spawn = spawn  # authoritative pose until the actor has ticked (get_transform is not)
+        self.spawn = spawn
         self.col = world.spawn_actor(bpl.find("sensor.other.collision"), carla.Transform(), attach_to=self.car)
         self.hits, self.col_events, self._col_eps = [], [], {}
         self.col.listen(self._on_collision)
@@ -271,12 +258,11 @@ class Racer:
         self.path, self.world, self.params = path, world, params
         self.drv, self.t_finish, self.vmax = None, None, 0.0
         self.stall_time, self.dnf, self.anchor, self.t_anchor = stall_time, False, None, 0.0
-        self.manual = None  # carla.VehicleControl while a human drives, None = autonomous
+        self.manual = None
         self.last_ctl = None
         self.dt = dt
 
     def _on_collision(self, e):
-        """One collision = one contact episode with the same actor (gap < 0.5 s of simulation)."""
         imp = e.normal_impulse
         impulse = math.sqrt(imp.x ** 2 + imp.y ** 2 + imp.z ** 2)
         t, aid = e.timestamp, e.other_actor.id
@@ -301,7 +287,6 @@ class Racer:
             self.manual = None
 
     def drive_manual(self, keys):
-        """Keyboard control (as in manual_control.py), rates per simulation step."""
         c = self.manual
         if keys[pygame.K_UP]:
             c.throttle, c.brake = min(c.throttle + 0.1, 1.0), 0.0
@@ -319,12 +304,9 @@ class Racer:
 
     @property
     def done(self):
-        """Finished or out of the race."""
         return self.t_finish is not None or self.dnf
 
     def _stalled(self, t):
-        """True when the car has not left a STALL_RADIUS circle in `stall_time` s (manual driving
-        does not count: the human may stop on purpose)."""
         xy = self.drv.pose[:2]
         if (self.anchor is None or self.manual is not None
                 or math.hypot(xy[0] - self.anchor[0], xy[1] - self.anchor[1]) > STALL_RADIUS):
@@ -346,7 +328,7 @@ class Racer:
         self.car.apply_control(ctl)
         self.last_ctl = ctl
         self.vmax = max(self.vmax, self.drv.dbg["v"])
-        if done:  # after the finish line it leaves the track so it does not block the others
+        if done:
             self.t_finish = t
             self.destroy()
 
@@ -361,7 +343,6 @@ class Racer:
 
 
 def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None, dt=DT, stall_time=STALL_TIME):
-    """Spawn `n` racers, skipping grid slots occupied by leftovers from a previous run."""
     driver_classes = driver_classes or [Driver] * n
     racers, slots = [], iter(slots)
     for i in range(n):
@@ -381,31 +362,30 @@ def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None, dt
 class View:
     """Pygame window with a chase camera of the selected car, HUD, and dynamic N-racer Grid View."""
 
-    def __init__(self, world, w, h):
+    def __init__(self, world, w, h, fullscreen=False):
         pygame.init()
         pygame.font.init()
         self.world, self.w, self.h = world, w, h
-        self.display = pygame.display.set_mode((w, h), pygame.HWSURFACE | pygame.DOUBLEBUF)
+        flags = pygame.HWSURFACE | pygame.DOUBLEBUF
+        if fullscreen:
+            flags |= pygame.FULLSCREEN
+        self.display = pygame.display.set_mode((w, h), flags)
         pygame.display.set_caption("carla_race")
         self.font = pygame.font.Font(pygame.font.get_default_font(), 16)
         self.cam, self._raw_frame = None, None
         self.cams = {}
         self._raw_frames = {}
-        self._surf_cache = {}  # car_name -> (frame_id, pygame.Surface)
+        self._surf_cache = {}
         self.f = w / (2.0 * np.tan(np.radians(90.0) / 2.0))
 
     @staticmethod
     def _grid_dims(n):
-        """Balanced (cols, rows) grid for `n` racers:
-        1 -> 1x1, 2 -> 2x1, 3-4 -> 2x2, 5-6 -> 3x2, 7-9 -> 3x3, 10-12 -> 4x3.
-        """
         n = max(int(n), 1)
         cols = math.ceil(math.sqrt(n))
         rows = math.ceil(n / cols)
         return cols, rows
 
     def _cell_rect(self, i, n, cols, rows):
-        """Viewport pygame.Rect for racer `i` of `n`, centering incomplete bottom rows."""
         sub_w = self.w // cols
         sub_h = self.h // rows
         row = i // cols
@@ -474,7 +454,6 @@ class View:
         self.cams.clear()
 
     def set_grid_mode(self, grid_view, racers, sel):
-        """Switch cleanly between single-car HUD and multi-car Grid View."""
         if grid_view:
             if self.cam and self.cam.is_alive:
                 self.cam.stop()
@@ -496,8 +475,7 @@ class View:
         self._raw_frame = image
 
     def _project(self, inv, pts):
-        """World points (N, 3) -> runs of pixel coordinates in front of the camera."""
-        c = inv @ np.column_stack([pts, np.ones(len(pts))]).T  # UE camera frame: x fwd, y right, z up
+        c = inv @ np.column_stack([pts, np.ones(len(pts))]).T
         ok = c[0] > 0.5
         u = np.clip(self.f * c[1] / np.maximum(c[0], 1e-3) + self.w / 2, -1e4, 1e4)
         v = np.clip(-self.f * c[2] / np.maximum(c[0], 1e-3) + self.h / 2, -1e4, 1e4)
@@ -513,8 +491,6 @@ class View:
         return [r for r in runs if len(r) > 1]
 
     def draw(self, lines, overlays=(), radar=None, points=()):
-        """HUD text plus 3D polylines `overlays`, 3D point sets `points` and an optional top-down
-        sensor panel `radar` = (driver, rgb)."""
         raw = self._raw_frame
         if raw is not None:
             surf, inv = self._decode_image(raw)
@@ -579,13 +555,12 @@ class View:
             prog_m = r.path.s[r.drv.idx] if r.drv else 0.0
             total_m = r.path.s[-1] if r.path else 1.0
 
-            # HUD background box sized to fit nicely at the bottom-left
+            # HUD box anchored at bottom-left corner
             box_w = min(rect.width - 12, 310)
             box_h = 50
             hud_bg = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
             hud_bg.fill((0, 0, 0, 145))
             
-            # Position box 6 pixels from the left and 6 pixels from the bottom of the cell
             hud_x = 6
             hud_y = rect.height - box_h - 6
             viewport.blit(hud_bg, (hud_x, hud_y))
@@ -594,7 +569,6 @@ class View:
             line1 = f"{r.name}: {status}"
             line2 = f"{v_kmh:4.0f} km/h | {prog_m:4.0f}/{total_m:.0f} m | hits: {len(r.hits)}"
             
-            # Draw text relative to the bottom-left hud box origin
             viewport.blit(self.font.render(line1, True, col), (hud_x + 6, hud_y + 4))
             viewport.blit(self.font.render(line2, True, (235, 235, 235)), (hud_x + 6, hud_y + 26))
 
@@ -616,23 +590,17 @@ class View:
         pygame.display.flip()
 
     def radar(self, drv, color, size=280):
-        """Top-down view of the perception of `drv` in the bottom-right corner, with the direction of
-        the road up (not the car's heading: when the car spins the view would spin with it, and the
-        car rotates inside it instead)."""
         panel = pygame.Surface((size, size), pygame.SRCALPHA)
         panel.fill((0, 0, 0, 160))
         x0, y0, _, car_yaw = drv.pose
         yaw = float(drv.path.yaw[min(drv.idx, len(drv.path) - 1)])
-        rel = car_yaw - yaw  # heading of the car relative to the road (positive = to the right)
+        rel = car_yaw - yaw
         r = max(drv.sense_radius, 1.0)
         scale, cx, cy = 0.7 * size / r, size / 2, 0.78 * size
         fx, fy = math.cos(yaw), math.sin(yaw)
 
-        def px(x, y):  # world -> panel (forward = up, right = right)
+        def px(x, y):
             dx, dy = x - x0, y - y0
-            # Project onto ego vehicle frame:
-            # - Forward axis (fwd = up on screen, i.e., -Y screen)
-            # - Right axis   (right = right on screen, i.e., +X screen)
             d_fwd = dx * fx + dy * fy
             d_right = -dx * fy + dy * fx
             return cx + d_right * scale, cy - d_fwd * scale
@@ -641,7 +609,7 @@ class View:
         for frac in (0.25, 0.5, 0.75):
             pygame.draw.circle(panel, (55, 55, 55, 255), (int(cx), int(cy)), int(frac * r * scale), 1)
         
-        fov = pygame.Surface((size, size), pygame.SRCALPHA)  # field of view of each LiDAR
+        fov = pygame.Surface((size, size), pygame.SRCALPHA)
         for sp in drv.lidar.cfg.sensors:
             arc = np.radians(np.linspace(sp.yaw - sp.hfov / 2, sp.yaw + sp.hfov / 2, 16)) + rel
             poly = [(cx, cy)] + [(cx + math.sin(a) * sp.range * scale, cy - math.cos(a) * sp.range * scale)
@@ -668,7 +636,7 @@ class View:
             col = SENSOR_COLORS[sensor_status(drv, o)]
             (ox, oy, _), (ex, ey, _), oyaw = o["c"], o["ext"], o["yaw"]
             co, si = math.cos(oyaw), math.sin(oyaw)
-            ex, ey = max(ex, 0.6 / scale), max(ey, 0.6 / scale)  # keep small props visible
+            ex, ey = max(ex, 0.6 / scale), max(ey, 0.6 / scale)
             poly = [px(ox + sx * ex * co - sy * ey * si, oy + sx * ex * si + sy * ey * co)
                     for sx, sy in ((1, 1), (1, -1), (-1, -1), (-1, 1))]
             pygame.draw.polygon(panel, (*col, 255), poly)
@@ -682,7 +650,7 @@ class View:
                 for sx, sy in ((1, 1), (1, -1), (-1, -1), (-1, 1))]
         pygame.draw.polygon(panel, (255, 255, 255, 255), body)
         pygame.draw.line(panel, (230, 60, 60, 255), (cx, cy),
-                         (cx + sr * 1.4 * hl, cy - cr * 1.4 * hl), 2)  # nose of the car
+                         (cx + sr * 1.4 * hl, cy - cr * 1.4 * hl), 2)
         panel.blit(self.font.render(f"{len(drv.lidar.sensors)} LiDARs  view {r:.0f} m", True, (255, 255, 255)), (6, 4))
         
         for i, (name, col) in enumerate(SENSOR_COLORS.items()):
@@ -702,14 +670,16 @@ def main():
     ap.add_argument("--map", default="Town04")
     ap.add_argument("--start", type=int, default=None, help="spawn point index of the start")
     ap.add_argument("--length", type=float, default=5000.0, help="minimum race length (m)")
-    ap.add_argument("--racers", type=int, default=3, help="number of autonomous racing cars")
+    ap.add_argument("--racers", type=int, default=5, help="number of autonomous racing cars")
     ap.add_argument("--traffic", type=int, default=0)
     ap.add_argument("--obstacles", type=int, default=6, help="number of barricades on the route")
     ap.add_argument("--params", default=PARAMS_FILE, help="parameter JSON file (driver.Params)")
     ap.add_argument("--vtop", type=float, default=None)
     ap.add_argument("--alat", type=float, default=None)
     ap.add_argument("--speed", type=float, default=1.0, help="initial simulation speed factor")
-    ap.add_argument("--res", default="1280x720")
+    ap.add_argument("--res", default="1280x720", help="resolution of the Pygame window")
+    ap.add_argument("--fullscreen", action="store_true", help="run Pygame window in 1920x1080 fullscreen")
+    ap.add_argument("--grid-record", action="store_true", help="automatically record the multi-view grid video to mp4")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--max-time", type=float, default=900.0)
     ap.add_argument("--telemetry", default=RUNS_DIR, help="directory for the run telemetry")
@@ -739,9 +709,11 @@ def main():
     spawns = world.get_map().get_spawn_points()
     a = spawns[args.start] if args.start is not None else rng.choice(spawns)
     racers, others, view, tel = [], [], None, None
+    grid_recorder = None
+
     try:
         t_plan = time.time()
-        slots = grid(world, a, args.racers + 4)  # spares in case a slot is occupied
+        slots = grid(world, a, args.racers + 4)
         driver_classes = [DRIVER_CLASSES[i % len(DRIVER_CLASSES)] for i in range(args.racers)]
         racers += spawn_racers(world, args.racers, CARS, slots, None, params, driver_classes,
                                stall_time=args.stall_time)
@@ -777,14 +749,21 @@ def main():
             a.location + carla.Location(x=-15 * fwd.x, y=-15 * fwd.y, z=45),
             carla.Rotation(pitch=-55, yaw=a.rotation.yaw)))
 
-        view = View(world, w, h)
+        view = View(world, w, h, fullscreen=args.fullscreen)
         sel, follow, paused, show_lines, world_lines, show_sensors = 0, False, False, True, False, True
         show_nodes = False
-        grid_view = False
+        
+        # Enable grid view by default if screen recording flag is passed
+        grid_view = args.grid_record
         racing_line = np.column_stack([path.xy, path.z + 0.15])
         speed_i = min(range(len(SPEEDS)), key=lambda i: abs(SPEEDS[i] - args.speed))
 
-        view.attach(racers[sel].car)
+        if grid_view:
+            view.set_grid_mode(True, racers, sel)
+            grid_filename = os.path.join(args.telemetry, f"grid_race_{int(time.time())}.mp4")
+            grid_recorder = GridRecorder(grid_filename, w=w, h=h, fps=20.0)
+        else:
+            view.attach(racers[sel].car)
 
         t, quit_ = 0.0, False
         while not quit_:
@@ -828,6 +807,9 @@ def main():
                     elif k == pygame.K_v:
                         grid_view = not grid_view
                         view.set_grid_mode(grid_view, racers, sel)
+                        if grid_view and grid_recorder is None:
+                            grid_filename = os.path.join(args.telemetry, f"grid_race_{int(time.time())}.mp4")
+                            grid_recorder = GridRecorder(grid_filename, w=w, h=h, fps=20.0)
 
             if not paused:
                 frame = world.tick()
@@ -840,7 +822,7 @@ def main():
                         view.detach_racer(r.name)
                 if tel:
                     tel.step(t, frame, racers, world, truth)
-            if racers[sel].done:  # selected car finished: switch to one still racing
+            if racers[sel].done:
                 alive = [i for i, r in enumerate(racers) if not r.done]
                 if alive:
                     sel = alive[0]
@@ -852,6 +834,8 @@ def main():
 
             if grid_view:
                 view.draw_grid(racers, sel=sel, t=t, sp=SPEEDS[speed_i], paused=paused)
+                if grid_recorder and not paused:
+                    grid_recorder.capture(view.display)
             else:
                 overlays = []
                 if show_lines:
@@ -918,8 +902,8 @@ def main():
             if stuck:
                 print(f"{', '.join(stuck)} stuck in the same spot for {args.stall_time:.0f} s: race stopped")
                 break
-            if not paused and sp != float("inf"):
-                time.sleep(max(0.0, DT / sp - (time.time() - wall)))
+            if not paused and SPEEDS[speed_i] != float("inf"):
+                time.sleep(max(0.0, DT / SPEEDS[speed_i] - (time.time() - wall)))
 
         print("Results:")
         for r in racers:
@@ -927,6 +911,8 @@ def main():
                 if r.t_finish else "STUCK (race stopped)" if r.dnf else "did not finish"
             print(f"  {r.name}: {res}, vmax {r.vmax * 3.6:.0f} km/h, collisions {len(r.hits)} {r.hits[:3]}")
     finally:
+        if grid_recorder:
+            grid_recorder.close()
         out = tel.close(t, racers) if tel else None
         if out:
             print(f"Telemetry: {os.path.abspath(out)} ({tel.seg} segments)")
