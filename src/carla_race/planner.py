@@ -71,11 +71,26 @@ class Path:
         return lo + int(np.argmin(d))
 
     def nearest_many(self, pts, lo, hi):
-        """Closest path index of many points (N, 2) and whether it lies in the window [lo, hi)."""
-        if getattr(self, "_tree", None) is None:
-            self._tree = cKDTree(self.xy)
-        _, j = self._tree.query(pts)
-        return j, (j >= lo) & (j < hi)
+        """Closest path index of many points (N, 2) within the local window [lo, hi).
+
+        Builds a local KD-tree over the active route slice so self-overlapping routes or
+        highway overpasses never match a distant pass of the route.
+        """
+        if len(pts) == 0:
+            return np.empty(0, dtype=int), np.empty(0, dtype=bool)
+        lo_c = max(0, int(lo))
+        hi_c = min(len(self), int(hi))
+        if hi_c <= lo_c:
+            return np.zeros(len(pts), dtype=int), np.zeros(len(pts), dtype=bool)
+        tree = cKDTree(self.xy[lo_c:hi_c])
+        _, j_local = tree.query(pts)
+        j = lo_c + j_local
+        win = np.ones(len(pts), dtype=bool)
+        if lo_c > 0:
+            win &= (j > lo_c)
+        if hi_c < len(self):
+            win &= (j < hi_c - 1)
+        return j, win
 
     def profile(self, v_top, a_lat, a_acc, a_brk, v_end=0.0):
         """Maximum speed profile: v^2|k| <= a_lat, braking a_brk and acceleration a_acc,
@@ -102,12 +117,7 @@ BOUND_SLOPE = 0.12  # max change of the lateral bounds per metre of path (~7 deg
 
 
 def _smooth_bounds(lo, hi, ds, slope=BOUND_SLOPE):
-    """Make the lateral bounds Lipschitz in s by shrinking the room only.
-
-    The road width changes abruptly (merge lanes, junctions). A trajectory that is clipped to such
-    bounds jumps sideways within a metre, a kink the car cannot follow. Bounds that open and close
-    gradually keep every clipped offset line smooth, and never exceed the real road.
-    """
+    """Make the lateral bounds Lipschitz in s by shrinking the room only."""
     lo, hi = lo.copy(), hi.copy()
     m = slope * ds
     for i in range(1, len(lo)):  # forward pass
@@ -125,7 +135,6 @@ def _road_extents(wp, same_dir_only):
         d, w = wp.lane_width / 2, wp
         for _ in range(12):
             same = w.lane_id * wp.lane_id > 0
-            # when crossing into an opposite-direction lane, the route's "left" is its "right"
             nxt = (w.get_left_lane() if (side == "left") == same else w.get_right_lane())
             if nxt is None or nxt.lane_type != carla.LaneType.Driving:
                 break
@@ -138,11 +147,7 @@ def _road_extents(wp, same_dir_only):
 
 
 def _min_curvature_offsets(xy, yaw, lo, hi, fix=5):
-    """Lateral offsets n_i (lo <= n <= hi) that minimize the curvature of the racing line.
-
-    p_i = c_i + n_i u_i is linear in n, so |D2 p|^2 (second difference) is quadratic: a bounded
-    QP solved by an active-set method. The first and last `fix` points stay on the centre line.
-    """
+    """Lateral offsets n_i (lo <= n <= hi) that minimize the curvature of the racing line."""
     N = len(xy)
     u = np.stack([-np.sin(yaw), np.cos(yaw)], axis=1)
     D = np.zeros((N - 2, N))
@@ -199,17 +204,9 @@ def long_route(world, start_loc, length, rng, min_leg=300.0):
 
 
 def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_line=True):
-    """Racing line over `route` (CARLA list of (waypoint, option)) using the full road width.
-    `p` (driver.Params) is not used: the speed profile belongs to each driver.
-
-    margin: minimum distance from the car axis to the road edge (half width + clearance).
-    """
+    """Racing line over `route` (CARLA list of (waypoint, option)) using the full road width."""
     if len(route) < 2:
         raise RuntimeError("route too short to plan a racing line")
-    # Reference = middle of the road, from the road edges of every waypoint (each with its own lane
-    # heading). The lane centres of the A* route are not usable as reference: the route changes lane
-    # with sideways jumps of up to several lanes in a few metres, where a polyline through them turns
-    # by up to 90 deg and the lateral bounds measured across it are garbage. The edges do not jump.
     loc = np.array([[wp.transform.location.x, wp.transform.location.y, wp.transform.location.z]
                     for wp, _ in route])
     hdg = np.radians([wp.transform.rotation.yaw for wp, _ in route])
@@ -225,20 +222,13 @@ def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_l
     s_new = np.arange(0.0, s[-1], ds)
     rs = lambda a: np.stack([np.interp(s_new, s, a[:, 0]), np.interp(s_new, s, a[:, 1])], axis=1)
     xy, left, right = rs(mid), rs(left), rs(right)
-    # the middle still steps sideways where lanes appear or end on one side: replace it with a
-    # smoothing spline that stays within ~REF_TOL of it (steps go, real bends stay), then measure the
-    # edges across that reference
     smooth = len(s_new) * REF_TOL ** 2
     xy = np.stack([UnivariateSpline(s_new, xy[:, i], k=3, s=smooth)(s_new) for i in (0, 1)], axis=1)
     z = np.interp(s_new, s, zs)
     center = Path(xy, ds, z)
     u = np.stack([-np.sin(center.yaw), np.cos(center.yaw)], axis=1)
-    # bounds from the real edges only: where the smoothed reference runs off a narrowing road the
-    # band does not contain it (forcing it in pulled the line off the road)
     lo = np.sum((left - xy) * u, axis=1) + margin   # left = negative
     hi = np.sum((right - xy) * u, axis=1) - margin
-    # CARLA's edges step out or in by a whole lane where lanes appear or end; a min-curvature line
-    # would kink into each step. Open and close the band gradually (shrinking it only).
     lo, hi = _smooth_bounds(lo, hi, ds)
     narrow = lo > hi  # road narrower than twice the margin: its middle
     lo[narrow] = hi[narrow] = 0.5 * (lo[narrow] + hi[narrow])
@@ -251,9 +241,6 @@ def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_l
     k = max(1, int(round(opt_ds / ds)))
     idx = np.unique(np.append(np.arange(0, len(xy), k), len(xy) - 1))
     n_c = _min_curvature_offsets(xy[idx], center.yaw[idx], lo[idx], hi[idx])
-    # The optimal nodes are smooth, but the dense centre line is not (straight segments between
-    # waypoints, lane changes of the A* route, junction joints): adding an interpolated offset to it
-    # brings its kinks back. Interpolate the optimal points themselves with a cubic spline instead.
     u_c = np.stack([-np.sin(center.yaw[idx]), np.cos(center.yaw[idx])], axis=1)
     pts_c = xy[idx] + n_c[:, None] * u_c
     keep = np.concatenate([[True], np.hypot(*np.diff(pts_c, axis=0).T) > 1e-3])

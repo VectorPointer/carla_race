@@ -66,11 +66,6 @@ class LidarConfig:
     max_miss: int = 4           # frames a track survives without detections (short occlusions)
     max_miss_static: int = 20   # same for a static object: it does not go anywhere, and losing it
                                 # for a few scans made the driver drop and restart its manoeuvre
-    # The centroid of a partly seen object jumps between scans (other faces, occlusion, parts that
-    # cluster together or not), which the filter reads as motion. Whether an object moves is decided
-    # from its net displacement over the last `static_win` s instead: below v_static it is static,
-    # and a static object keeps the union of everything seen of it, so it does not shrink when only
-    # a part is visible.
     v_static: float = 2.0       # m/s
     static_win: float = 1.0     # s
 
@@ -143,19 +138,22 @@ class Lidar:
         c, path = self.cfg, self.path
         w = self._points(ms)
         self.cloud = w[::2]
+        if len(w) < c.min_pts:
+            self.hits = np.zeros((0, 3))
+            return []
         j, win = path.nearest_many(w[:, :2], ego_idx - 30, ego_idx + int(c.range / path.ds) + 30)
         yaw = path.yaw[j]
         dx, dy = w[:, 0] - path.xy[j, 0], w[:, 1] - path.xy[j, 1]
-        s = path.s[j] + dx * np.cos(yaw) + dy * np.sin(yaw)
+        ds_proj = dx * np.cos(yaw) + dy * np.sin(yaw)
+        s = path.s[j] + ds_proj
         e = -dx * np.sin(yaw) + dy * np.cos(yaw)
-        road = win & (e > path.rel_lo[j] - c.band) & (e < path.rel_hi[j] + c.band)
+        road = (win & (np.abs(ds_proj) <= 2.5 * path.ds)
+                & (e > path.rel_lo[j] - c.band) & (e < path.rel_hi[j] + c.band))
         s, e, w, j = s[road], e[road], w[road], j[road]
         if len(s) < c.min_pts:
             self.hits = np.zeros((0, 3))
             return []
-        # local ground: lowest point of each road cell. The route height alone is not enough
-        # (banked roads, racing line far from the centre line); it only bounds the estimate, so
-        # a car covering a whole cell is not taken for the ground
+        # local ground: lowest point of each road cell
         ci = ((s - s.min()) / c.ground_cell[0]).astype(int)
         ce = ((e - e.min()) / c.ground_cell[1]).astype(int)
         flat = ci * (ce.max() + 1) + ce
@@ -210,11 +208,12 @@ class Lidar:
         self.stamp = stamp
         dets = self._detect(ms, ego_idx)
         for t in self.tracks:  # constant-velocity prediction
+            t["xy_filt"] = t["xy_filt"] + t["v"] * dt
             t["xy"] = t["xy"] + t["v"] * dt
             along = float(t["v"] @ np.array([math.cos(t["yaw"]), math.sin(t["yaw"])])) * dt
             t["s"] = (t["s"][0] + along, t["s"][1] + along)
-        # greedy nearest-neighbour association
-        pairs = sorted((float(np.hypot(*(d["xy"] - t["xy"]))), a, b)
+        # greedy nearest-neighbour association using filtered centroid
+        pairs = sorted((float(np.hypot(*(d["xy"] - t["xy_filt"]))), a, b)
                        for a, t in enumerate(self.tracks) for b, d in enumerate(dets))
         used_t, used_d = set(), set()
         for dist, a, b in pairs:
@@ -223,8 +222,8 @@ class Lidar:
             used_t.add(a)
             used_d.add(b)
             t, d = self.tracks[a], dets[b]
-            r = d["xy"] - t["xy"]
-            t["xy"] = t["xy"] + c.alpha * r
+            r = d["xy"] - t["xy_filt"]
+            t["xy_filt"] = t["xy_filt"] + c.alpha * r
             if dt > 0:
                 t["v_est"] = t["v_est"] + c.beta / dt * r
             t.update(z=d["z"], hits=t["hits"] + 1, miss=0)
@@ -233,16 +232,18 @@ class Lidar:
             while len(hist) > 2 and stamp - hist[1][0] >= c.static_win:
                 hist.pop(0)
             span = stamp - hist[0][0]
-            static = t["static"]  # new objects are static until their motion is observed
             if span >= 0.3:
                 static = float(np.hypot(*(d["xy"] - hist[0][1]))) / span < c.v_static
-            t["v"] = np.zeros(2) if static else t["v_est"]
-            if static and t["static"]:  # grow the box with what is seen now
+                t["v"] = np.zeros(2) if static else t["v_est"]
+            else:
+                static = False
+                t["v"] = np.zeros(2)
+            if static and t["static"]:  # grow the static box without corrupting xy_filt
                 box = self._box(min(t["s"][0], d["s"][0]), max(t["s"][1], d["s"][1]),
                                 min(t["e"][0], d["e"][0]), max(t["e"][1], d["e"][1]))
                 t.update(xy=box["xy"], yaw=box["yaw"], s=box["s"], e=box["e"], ext=box["ext"])
             else:
-                t.update(yaw=d["yaw"], s=d["s"], e=d["e"], ext=d["ext"])
+                t.update(xy=t["xy_filt"].copy(), yaw=d["yaw"], s=d["s"], e=d["e"], ext=d["ext"])
             t["static"] = static
         for a, t in enumerate(self.tracks):
             if a not in used_t:
@@ -250,8 +251,9 @@ class Lidar:
         self.tracks = [t for t in self.tracks
                        if t["miss"] <= (c.max_miss_static if t.get("static") else c.max_miss)]
         for b, d in enumerate(dets):
-            if b not in used_d:  # new object: assumed static until its motion is observed
-                self.tracks.append(dict(d, id=self.next_id, v=np.zeros(2), v_est=np.zeros(2), static=True,
+            if b not in used_d:
+                self.tracks.append(dict(d, id=self.next_id, xy_filt=d["xy"].copy(),
+                                        v=np.zeros(2), v_est=np.zeros(2), static=False,
                                         hist=[(stamp, d["xy"])], hits=1, miss=0))
                 self.next_id += 1
         return [t for t in self.tracks if t["hits"] >= 2]
