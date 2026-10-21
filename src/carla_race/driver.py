@@ -570,8 +570,8 @@ class Driver:
 
 class StateFeedbackDriver(Driver):
     """Shared race driver with state-feedback lateral steering."""
-    k_y = 0.6
-    k_psi = 2.3
+    k_y = 0.1
+    k_psi = 0.9
     k_beta = 0.1
     k_r = 0.45
     k_ff = 1.0
