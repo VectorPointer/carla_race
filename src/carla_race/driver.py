@@ -612,9 +612,9 @@ class StateFeedbackDriver(Driver):
 class NonlinearStateFeedbackDriver(Driver):
     """Shared race driver with nonlinear state-feedback lateral steering."""
 
-    k_y = 0.6
-    k_psi = 2.3
-    k_beta = 0.1
+    k_y = 0.2
+    k_psi = 1.8
+    k_beta = 0.2
     k_r = 0.45
     k_ff = 1.0
 
