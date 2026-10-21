@@ -205,11 +205,12 @@ def long_route(world, start_loc, length, rng, min_leg=300.0):
     return route
 
 
-def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_line=True):
+def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_line=True, debug=None):
     """Racing line over `route` (CARLA list of (waypoint, option)) using the full road width.
     `p` (driver.Params) is not used: the speed profile belongs to each driver.
 
     margin: minimum distance from the car axis to the road edge (half width + clearance).
+    debug: optional dict that receives the intermediate results of every step (to draw them).
     """
     if len(route) < 2:
         raise RuntimeError("route too short to plan a racing line")
@@ -224,6 +225,9 @@ def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_l
     ext = np.array([_road_extents(wp, same_dir_only) for wp, _ in route])  # (left, right)
     left, right = loc[:, :2] - ext[:, :1] * nrm, loc[:, :2] + ext[:, 1:] * nrm
     mid = 0.5 * (left + right)
+    if debug is not None:
+        debug.update(nodes=loc[:, :2].copy(), node_hdg=hdg, extents=ext, node_left=left.copy(),
+                     node_right=right.copy(), node_mid=mid.copy())
     keep = np.concatenate([[True], np.hypot(*np.diff(mid, axis=0).T) > 1e-3])
     mid, left, right, zs = mid[keep], left[keep], right[keep], loc[keep, 2]
     s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(mid, axis=0).T))])
@@ -232,6 +236,8 @@ def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_l
     s_new = np.arange(0.0, s[-1], ds)
     rs = lambda a: np.stack([np.interp(s_new, s, a[:, 0]), np.interp(s_new, s, a[:, 1])], axis=1)
     xy, left, right = rs(mid), rs(left), rs(right)
+    if debug is not None:
+        debug.update(mid_raw=xy.copy(), edge_left=left.copy(), edge_right=right.copy(), s_mid=s_new.copy())
     # the middle still steps sideways where lanes appear or end on one side: replace it with a
     # smoothing spline that stays within ~REF_TOL of it (steps go, real bends stay), then measure the
     # edges across that reference
@@ -239,6 +245,8 @@ def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_l
     xy = np.stack([UnivariateSpline(s_new, xy[:, i], k=3, s=smooth)(s_new) for i in (0, 1)], axis=1)
     z = np.interp(s_new, s, zs)
     center = Path(xy, ds, z)
+    if debug is not None:
+        debug.update(reference=xy.copy(), reference_s=center.s.copy(), reference_kappa=center.kappa.copy())
     u = np.stack([-np.sin(center.yaw), np.cos(center.yaw)], axis=1)
     # bounds from the real edges only: where the smoothed reference runs off a narrowing road the
     # band does not contain it (forcing it in pulled the line off the road)
@@ -246,7 +254,11 @@ def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_l
     hi = np.sum((right - xy) * u, axis=1) - margin
     # CARLA's edges step out or in by a whole lane where lanes appear or end; a min-curvature line
     # would kink into each step. Open and close the band gradually (shrinking it only).
+    if debug is not None:
+        debug.update(lo_raw=lo.copy(), hi_raw=hi.copy())
     lo, hi = _smooth_bounds(lo, hi, ds)
+    if debug is not None:
+        debug.update(lo_smooth=lo.copy(), hi_smooth=hi.copy())
     narrow = lo > hi  # road narrower than twice the margin: its middle
     lo[narrow] = hi[narrow] = 0.5 * (lo[narrow] + hi[narrow])
     if not racing_line:
@@ -258,6 +270,8 @@ def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_l
     k = max(1, int(round(opt_ds / ds)))
     idx = np.unique(np.append(np.arange(0, len(xy), k), len(xy) - 1))
     n_c = _min_curvature_offsets(xy[idx], center.yaw[idx], lo[idx], hi[idx])
+    if debug is not None:
+        debug.update(qp_idx=idx.copy(), qp_offsets=n_c.copy())
     # The optimal nodes are smooth, but the dense centre line is not (straight segments between
     # waypoints, lane changes of the A* route, junction joints): adding an interpolated offset to it
     # brings its kinks back. Interpolate the optimal points themselves with a cubic spline instead.
@@ -274,4 +288,6 @@ def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_l
     path = Path(line, ds, np.interp(sc, center.s, z))
     # room on each side of the line, opening and closing gradually
     path.rel_lo, path.rel_hi = _smooth_bounds(np.minimum(lo - n, 0.0), np.maximum(hi - n, 0.0), ds)
+    if debug is not None:
+        debug.update(qp_points=pts_c.copy(), line_ref_s=sc.copy(), line_offsets=n.copy())
     return path
