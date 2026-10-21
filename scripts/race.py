@@ -472,24 +472,28 @@ class View:
         pygame.display.flip()
 
     def radar(self, drv, color, size=280):
-        """Top-down view of the perception of `drv`, heading up, in the bottom-right corner."""
+        """Top-down view of the perception of `drv` in the bottom-right corner, with the direction of
+        the road up (not the car's heading: when the car spins the view would spin with it, and the
+        car rotates inside it instead)."""
         panel = pygame.Surface((size, size), pygame.SRCALPHA)
         panel.fill((0, 0, 0, 160))
-        x0, y0, _, yaw = drv.pose
+        x0, y0, _, car_yaw = drv.pose
+        yaw = float(drv.path.yaw[min(drv.idx, len(drv.path) - 1)])
+        rel = car_yaw - yaw  # heading of the car relative to the road (positive = to the right)
         r = max(drv.sense_radius, 1.0)
         scale, cx, cy = 0.7 * size / r, size / 2, 0.78 * size
         fx, fy = math.cos(yaw), math.sin(yaw)
 
         def px(x, y):  # world -> panel (forward = up, right = right)
             dx, dy = x - x0, y - y0
-            return cx + (-fy * dx + fx * dy) * scale, cy - (-fx * dx + fy * dy) * scale
+            return cx + (-fy * dx + fx * dy) * scale, cy - (fx * dx + fy * dy) * scale
 
         pygame.draw.circle(panel, (90, 90, 90, 255), (int(cx), int(cy)), int(r * scale), 1)
         for frac in (0.25, 0.5, 0.75):
             pygame.draw.circle(panel, (55, 55, 55, 255), (int(cx), int(cy)), int(frac * r * scale), 1)
         fov = pygame.Surface((size, size), pygame.SRCALPHA)  # field of view of each LiDAR
         for sp in drv.lidar.cfg.sensors:
-            arc = np.radians(np.linspace(sp.yaw - sp.hfov / 2, sp.yaw + sp.hfov / 2, 16))
+            arc = np.radians(np.linspace(sp.yaw - sp.hfov / 2, sp.yaw + sp.hfov / 2, 16)) + rel
             poly = [(cx, cy)] + [(cx + math.sin(a) * sp.range * scale, cy - math.cos(a) * sp.range * scale)
                                    for a in arc]
             pygame.draw.polygon(fov, (60, 140, 255, 40), poly)
@@ -499,7 +503,7 @@ class View:
             if len(pts):
                 dx, dy = pts[:, 0] - x0, pts[:, 1] - y0
                 u = (cx + (-fy * dx + fx * dy) * scale).astype(int)
-                v = (cy - (-fx * dx + fy * dy) * scale).astype(int)
+                v = (cy - (fx * dx + fy * dy) * scale).astype(int)
                 inside = (u >= 0) & (u < size) & (v >= 0) & (v < size)
                 for a, b in zip(u[inside], v[inside]):
                     panel.set_at((a, b), col)
@@ -517,7 +521,12 @@ class View:
                 pygame.draw.line(panel, (*col, 255), px(ox, oy),
                                  px(ox + PREDICT_T * o["v"][0], oy + PREDICT_T * o["v"][1]), 1)
         hl, hw = drv.half_l * scale, drv.half_w * scale
-        pygame.draw.rect(panel, (255, 255, 255, 255), pygame.Rect(cx - hw, cy - hl, 2 * hw, 2 * hl).inflate(2, 2))
+        sr, cr = math.sin(rel), math.cos(rel)
+        body = [(cx + (sx * hw * cr + sy * hl * sr), cy - (-sx * hw * sr + sy * hl * cr))
+                for sx, sy in ((1, 1), (1, -1), (-1, -1), (-1, 1))]
+        pygame.draw.polygon(panel, (255, 255, 255, 255), body)
+        pygame.draw.line(panel, (230, 60, 60, 255), (cx, cy),
+                         (cx + sr * 1.4 * hl, cy - cr * 1.4 * hl), 2)  # nose of the car
         panel.blit(self.font.render(f"{len(drv.lidar.sensors)} LiDARs  view {r:.0f} m", True, (255, 255, 255)), (6, 4))
         for i, (name, col) in enumerate(SENSOR_COLORS.items()):
             panel.blit(self.font.render(name, True, col), (6, size - 22 * (4 - i)))

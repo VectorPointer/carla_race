@@ -133,7 +133,7 @@ Lección 6. Velocidad máxima en cada punto de la línea:
 
 | Sensor | Orientación | Alcance | Para qué |
 |---|---|---|---|
-| Frontal | 0° | 120 m, 50° | obstáculos lejanos (frenar desde velocidad punta) |
+| Frontal | 0° | 120 m, 50° (32 canales en 4.5° verticales) | obstáculos lejanos (frenar desde velocidad punta) |
 | Frontales laterales | ±45° | 80 m | curvas, coches a adelantar |
 | Laterales | ±90° | 30 m | coches al lado |
 
@@ -141,7 +141,7 @@ Pipeline en cada fotograma:
 
 1. Puntos al sistema de la **carretera** (s a lo largo de la ruta, e lateral) y se quedan solo los
    de la calzada.
-2. **Eliminación del suelo** por altura sobre el suelo local.
+2. **Eliminación del suelo** por altura sobre una superficie de carretera ajustada en cada escaneo (altura de la ruta + desfase + pendiente lateral/peralte, ajustados con las celdas cercanas); ver abajo.
 3. **Clustering** por componentes conexas en una rejilla (s, e) → cajas alineadas con la carretera.
 4. **Tracking:** asociación al vecino más cercano y filtro **alfa-beta**. La velocidad se estima, el
    LiDAR no la mide.
@@ -155,8 +155,27 @@ Pipeline en cada fotograma:
 - **Objetos estáticos:** conservan la **unión** de todo lo visto, así que no encogen cuando solo se
   ve una parte. Además se mantienen **2 s** sin detecciones (los móviles, 0.4 s). Perder una
   barricada unas décimas hacía que el coche abandonara la esquiva.
-- **Límite real:** los objetos pequeños (conos) se ven tarde, a ~20–25 m. Se compensa pasando con
-  holgura (sección 7).
+- **Suelo: una banda estrecha alrededor de la superficie de la carretera.** El LiDAR frontal solo
+  toca el suelo en anillos separados ~7 m a 40 m y ~27 m a 80 m. Lejos, un obstáculo bajo (valla de
+  0.8 m, cono) llena celdas enteras y su propio punto más bajo se tomaba por «suelo», con lo que le
+  quedaba poca altura y se descartaba. Con la tolerancia anterior (±0.5 m) una valla solo se veía a
+  menos de ~50 m, demasiado tarde para esquivarla a 150–200 km/h. La superficie (altura de la ruta,
+  desfase y peralte) se ajusta con las celdas cercanas, donde sí se ve la carretera, y se aplica
+  también lejos con tolerancia ±0.12 m. Validado con un LiDAR simulado y la función real de
+  detección: la valla a 70 m pasa de 0 % a 94 % detectada, sin falsos positivos en carreteras con
+  peraltes de −8 % a +10 %.
+- **Rutas que pasan dos veces por el mismo sitio:** cada punto del LiDAR se asigna al punto de
+  ruta más cercano. Si se busca en toda la ruta, y la ruta cruza o recorre la misma carretera en
+  los dos sentidos, un punto cercano a la *otra* pasada se asigna a ella y se descarta por estar
+  fuera de la ventana del coche. En la grabación, las vallas de una barricada (a +0.65 y +1.95 m de
+  la línea de esta pasada y a +0.27 y +1.57 m de la otra) no se veían nunca, y el cono (a −0.75 y
+  −1.13 m) sí: los coches pensaban que bastaba con rodear el cono y esquivaban hacia las vallas.
+  Ahora la búsqueda se restringe a la ventana del coche. Se detectó comparando la nube de puntos
+  real (7 y 10 puntos sobre las vallas) con lo que llegaba al rastreador (4 puntos de obstáculo),
+  y tras el arreglo la caja percibida pasa de [−0.7, +0.2] a [−0.7, +2.4] m.
+- **Resolución vertical:** con 16 canales de 0.43°, una valla de 0.8 m a 90 m es menos de un anillo.
+  Pasamos el LiDAR frontal a 32 canales en +1.0°…−3.5° (0.14°), a un coste de ~0.3 ms por escaneo.
+  A 90 m el cono pasa de 0 % a 100 % y la valla de 62 % a 81 %.
 
 ---
 

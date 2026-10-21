@@ -71,11 +71,18 @@ class Path:
         return lo + int(np.argmin(d))
 
     def nearest_many(self, pts, lo, hi):
-        """Closest path index of many points (N, 2) and whether it lies in the window [lo, hi)."""
-        if getattr(self, "_tree", None) is None:
-            self._tree = cKDTree(self.xy)
-        _, j = self._tree.query(pts)
-        return j, (j >= lo) & (j < hi)
+        """Closest path index of many points (N, 2) among the window [lo, hi) only, and whether the
+        window holds any path point.
+
+        The search must stay in the window: the route often passes twice through the same place (a
+        crossing, or the same road in both directions), and a point nearer to the other pass would be
+        assigned to it and then discarded as outside the window, so obstacles lying on that side
+        of the road (a barrier at +1 m of this pass, +0.3 m of the other) were never seen."""
+        lo, hi = max(int(lo), 0), min(int(hi), len(self))
+        if hi - lo < 2:
+            return np.full(len(pts), max(lo, 0)), np.zeros(len(pts), bool)
+        _, j = cKDTree(self.xy[lo:hi]).query(pts)
+        return j + lo, np.ones(len(pts), bool)
 
     def profile(self, v_top, a_lat, a_acc, a_brk, v_end=0.0):
         """Maximum speed profile: v^2|k| <= a_lat, braking a_brk and acceleration a_acc,
