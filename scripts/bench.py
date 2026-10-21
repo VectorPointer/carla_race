@@ -16,11 +16,11 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from race import (  # noqa: E402
     CARS,
+    DRIVER_CLASSES,
     DT,
     PARAMS_FILE,
     RUNS_DIR,
     STALL_TIME,
-    Video,
     grid,
     rearmost,
     spawn_obstacles,
@@ -32,6 +32,46 @@ from carla_race.connection import connect  # noqa: E402
 from carla_race.driver import Driver, MPCDriver, NonlinearStateFeedbackDriver, Params, StateFeedbackDriver  # noqa: E402
 from carla_race.planner import Path, long_route, plan  # noqa: E402
 from carla_race.telemetry import Telemetry  # noqa: E402
+
+
+class Video:
+    """Chase-camera recording of a car, encoded straight to mp4 with ffmpeg."""
+
+    def __init__(self, path, world, car, w=640, h=360, fps=5.0):
+        import subprocess
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
+        self.proc = subprocess.Popen(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra",
+             "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", "-an", "-c:v", "libx264",
+             "-preset", "veryfast", "-pix_fmt", "yuv420p", path],
+            stdin=subprocess.PIPE)
+        bpl = world.get_blueprint_library()
+        bp = bpl.find("sensor.camera.rgb")
+        bp.set_attribute("image_size_x", str(w))
+        bp.set_attribute("image_size_y", str(h))
+        bp.set_attribute("fov", "88")
+        bp.set_attribute("sensor_tick", str(1.0 / fps))
+        tf = carla.Transform(carla.Location(x=-10.0, z=3.8), carla.Rotation(pitch=-7.0))
+        self.cam = world.spawn_actor(bp, tf, attach_to=car,
+                                     attachment_type=carla.AttachmentType.SpringArmGhost)
+        self.cam.listen(self._on_image)
+
+    def _on_image(self, image):
+        try:
+            self.proc.stdin.write(image.raw_data)  # BGRA, same layout as the sensor
+        except (BrokenPipeError, ValueError):
+            pass
+
+    def close(self):
+        if self.cam is not None and self.cam.is_alive:
+            self.cam.stop()
+            self.cam.destroy()
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=30)
+        except Exception:
+            pass
 
 
 def main():
@@ -55,8 +95,9 @@ def main():
     ap.add_argument("--video", default=None, help="record the race to this mp4")
     ap.add_argument("--video-fps", type=float, default=5.0, help="camera frames per simulated second")
     ap.add_argument("--video-size", default="640x360", help="WxH of the recorded video")
-    ap.add_argument("--driver", choices=("pursuit", "state", "nonlinear", "mpc"), default="pursuit",
-                    help="lateral controller: pure pursuit, state feedback, nonlinear state feedback, or MPC")
+    ap.add_argument("--driver", choices=("pursuit", "state", "nonlinear", "mpc", "mix"), default="pursuit",
+                    help="lateral controller: pure pursuit, state feedback, nonlinear state feedback, MPC, "
+                         "or mix (one per car, as race.py: race.DRIVER_CLASSES)")
     ap.add_argument("--json", default=None, help="append the result as a JSON line to this file")
     ap.add_argument("--telemetry", default=RUNS_DIR, help="directory for the run telemetry")
     ap.add_argument("--no-telemetry", action="store_true")
@@ -81,10 +122,13 @@ def main():
     racers, others, tel, video, t = [], [], None, None, 0.0
     try:
         slots = grid(world, a, args.racers + 4)  # spares in case a slot is occupied
-        driver_cls = {"pursuit": Driver, "state": StateFeedbackDriver,
-                      "nonlinear": NonlinearStateFeedbackDriver, "mpc": MPCDriver}[args.driver]
+        if args.driver == "mix":
+            classes = (DRIVER_CLASSES + [Driver] * args.racers)[:args.racers]
+        else:
+            classes = [{"pursuit": Driver, "state": StateFeedbackDriver,
+                        "nonlinear": NonlinearStateFeedbackDriver, "mpc": MPCDriver}[args.driver]] * args.racers
         racers += spawn_racers(world, args.racers, cars, slots, None, params,
-                               [driver_cls] * args.racers, dt=args.dt, stall_time=args.stall_time)
+                               classes, dt=args.dt, stall_time=args.stall_time)
         if args.path:
             path = Path.from_npz(args.path)  # fast: reuse the route of a previous run
         else:
@@ -138,7 +182,7 @@ def main():
                             hits=len(r.hits), hit_types=sorted(set(r.hits))[:4], out_max=r.out_max,
                             beta_max=np.degrees(r.beta_max), a_lat=r.drv.a_lat, brk=r.drv.brake_decel))
             x = res[-1]
-            print(f"{x['name']} {x['car']}: "
+            print(f"{x['name']} {x['car']} [{type(r.drv).__name__}]: "
                   f"{'t=%.1f s' % x['t'] if x['t'] else 'DNF%s %.0f m' % (' (stuck)' if r.dnf else '', x['progress'])} / {x['length']:.0f} m, "
                   f"vmax {x['vmax']:.0f}, collisions {x['hits']} {x['hit_types']}, off-band {x['out_max']:.2f} m, "
                   f"beta {x['beta_max']:.1f} deg, a_lat {x['a_lat']:.1f}, braking {x['brk']:.1f}")

@@ -404,6 +404,27 @@ class Driver:
         self.integral, self.stuck_t, self.rev, self.rev_tries = 0.0, 0.0, None, 0
         self.lat_int = 0.0
 
+    def _plan_frame(self, x, y, yaw, pts):
+        """Lateral and heading errors and curvature w.r.t. the planned local trajectory `pts`
+        (racing line plus the avoidance manoeuvre), not the racing line: a controller that holds the
+        car parallel to the racing line fights every swerve and reaches the obstacle late.
+
+        Returns e_y (m, positive = right of the plan), e_psi (rad), the arc length of each plan
+        point relative to the car, the plan curvature there and the curvature at the car."""
+        d = np.diff(pts, axis=0)
+        seg = np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-6)
+        hdg = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+        s = np.concatenate([[0.0], np.cumsum(seg)])[:-1]
+        m = min(len(hdg), 20)
+        j = int(np.argmin(np.hypot(pts[:m, 0] - x, pts[:m, 1] - y)))
+        ref_yaw = hdg[j]
+        e_y = -math.sin(ref_yaw) * (x - pts[j, 0]) + math.cos(ref_yaw) * (y - pts[j, 1])
+        e_psi = (yaw - ref_yaw + math.pi) % (2 * math.pi) - math.pi
+        kap = np.gradient(hdg, s) if len(hdg) > 2 else np.zeros(len(hdg))
+        w = 2  # ~5 m moving average: the plan is sampled every metre
+        kap = np.convolve(np.pad(kap, w, mode="edge"), np.ones(2 * w + 1) / (2 * w + 1), mode="valid")
+        return e_y, e_psi, s - s[j], kap, float(kap[j])
+
     def _lateral_delta(self, x, y, yaw, vel, v, pts):
         """Return steering angle and sideslip for the selected local trajectory."""
         p = self.p
@@ -572,9 +593,7 @@ class StateFeedbackDriver(Driver):
         alpha = math.atan2(rel[target_idx, 1], rel[target_idx, 0]) - yaw
         alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
 
-        right_x, right_y = -math.sin(ref_yaw), math.cos(ref_yaw)
-        e_y = right_x * (x - ref_x) + right_y * (y - ref_y)
-        e_psi = (yaw - ref_yaw + math.pi) % (2 * math.pi) - math.pi
+        e_y, e_psi, _, _, kap = self._plan_frame(x, y, yaw, pts)
         beta = 0.0
         if v > 4.0:
             beta = (math.atan2(vel.y, vel.x) - yaw + math.pi) % (2 * math.pi) - math.pi
@@ -582,7 +601,7 @@ class StateFeedbackDriver(Driver):
 
         yaw_rate = math.radians(self.car.get_angular_velocity().z)
         e_r = yaw_rate - v * ref_kappa
-        delta = (self.k_ff * math.atan(self.L * ref_kappa)
+        delta = (self.k_ff * math.atan(self.L * kap)
                  - k_y * e_y
                  - k_psi * e_psi
                  - self.k_beta * beta
@@ -621,9 +640,7 @@ class NonlinearStateFeedbackDriver(Driver):
         alpha = math.atan2(rel[target_idx, 1], rel[target_idx, 0]) - yaw
         alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
 
-        right_x, right_y = -math.sin(ref_yaw), math.cos(ref_yaw)
-        e_y = right_x * (x - ref_x) + right_y * (y - ref_y)
-        e_psi = (yaw - ref_yaw + math.pi) % (2 * math.pi) - math.pi
+        e_y, e_psi, _, _, kap = self._plan_frame(x, y, yaw, pts)
 
         beta = 0.0
         if v > 4.0:
@@ -632,7 +649,7 @@ class NonlinearStateFeedbackDriver(Driver):
 
         yaw_rate = math.radians(self.car.get_angular_velocity().z)
         e_r = yaw_rate - v * ref_kappa
-        delta = (self.k_ff * math.atan(self.L * ref_kappa)
+        delta = (self.k_ff * math.atan(self.L * kap)
                  - k_y * sinc(e_psi) * e_y
                  - k_psi * e_psi
                  - self.k_beta * beta
@@ -731,6 +748,10 @@ class MPCDriver(Driver):
         sample_d = np.arange(self.horizon) * max(v, 3.0) * self.mpc_dt
         d_plan = np.arange(len(local_kappa)) * path.ds
         kappa = np.interp(sample_d, d_plan, local_kappa)
+        e_y, e_psi, s_plan, kap_plan, _ = self._plan_frame(x, y, yaw, pts)
+
+        # curvature of the planned trajectory (with the avoidance manoeuvre) ahead of the car
+        kappa = np.interp(np.arange(self.horizon) * max(v, 3.0) * self.mpc_dt, s_plan, kap_plan)
 
         delta_limit = self.max_steer * self.lim.steer_factor(v)
         previous = float(np.clip(self._mpc_last[0], -delta_limit, delta_limit))

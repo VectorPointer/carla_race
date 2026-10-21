@@ -38,7 +38,10 @@ class LidarSpec:
 
 # front: narrow and dense around the horizon to see far; the others are coarser and shorter
 SENSORS = (
-    LidarSpec("front", 0.0, 120.0, 50.0, 0.3, 16, 1.5, -5.0),
+    # 32 channels in 4.5 deg: a 0.8 m barrier at 90 m is under one 0.43 deg ring of the old 16 in
+    # 6.5 deg, so far away it was hit by a single ring or none (the ground is only 29 m ahead of the
+    # lowest beam, the side LiDARs see the road closer)
+    LidarSpec("front", 0.0, 120.0, 50.0, 0.3, 32, 1.0, -3.5),
     LidarSpec("front_left", -45.0, 80.0, 50.0, 0.5, 16, 2.0, -12.0),
     LidarSpec("front_right", 45.0, 80.0, 50.0, 0.5, 16, 2.0, -12.0),
     LidarSpec("left", -90.0, 30.0, 60.0, 1.0, 16, 2.0, -20.0),
@@ -55,7 +58,9 @@ class LidarConfig:
     h_min: float = 0.25         # m above the road: lower points are ground
     h_max: float = 2.8          # m: higher points are bridges, signs, trees
     ground_cell: tuple = (2.0, 1.5)  # m (along, lateral), cells of the local ground estimate
-    ground_tol: float = 0.5     # m, max deviation of the local ground from the route height
+    ground_tol: float = 0.12    # m, max deviation of the local ground from the fitted road surface
+    ground_near: float = 45.0   # m, the surface (height offset, banking) is fitted on cells this close
+    ground_smooth: float = 0.3  # weight of the new fit in the running estimate
     band: float = 1.3           # m beyond the reachable band of the car axis (~road edge)
     cell: float = 0.6           # m, clustering grid
     min_pts: int = 2            # far objects get few points at these resolutions
@@ -153,13 +158,41 @@ class Lidar:
         if len(s) < c.min_pts:
             self.hits = np.zeros((0, 3))
             return []
-        # local ground: lowest point of each road cell
+        # Local ground: lowest point of each road cell, bounded to a narrow band around the road
+        # surface. The surface is the route height plus an offset and a lateral slope (banking)
+        # fitted every scan on the nearby cells, where the road itself is seen. Far away the
+        # LiDAR hits the ground only every tens of metres, so a low obstacle (barrier, cone) fills
+        # whole cells and its own lowest point would be taken for the ground: the band is what
+        # keeps it visible (with a loose band, a 0.8 m barrier was only seen closer than 50 m).
         ci = ((s - s.min()) / c.ground_cell[0]).astype(int)
         ce = ((e - e.min()) / c.ground_cell[1]).astype(int)
         flat = ci * (ce.max() + 1) + ce
         low = np.full(flat.max() + 1, np.inf)
         np.minimum.at(low, flat, w[:, 2])
-        ground = np.clip(low[flat], path.z[j] - c.ground_tol, path.z[j] + c.ground_tol)
+        n = np.bincount(flat, minlength=len(low))
+        used = n > 0
+        cnt = np.maximum(n, 1)
+        e_c = np.bincount(flat, weights=e, minlength=len(low)) / cnt
+        z_c = np.bincount(flat, weights=path.z[j], minlength=len(low)) / cnt
+        s_c = np.bincount(flat, weights=s, minlength=len(low)) / cnt
+        near = used & (s_c < path.s[ego_idx] + c.ground_near)
+        res = low - z_c
+        k0, c0 = getattr(self, "surface", (0.0, 0.0))
+        sel = near & (res > -0.4) & (res < 0.4)
+        for tol in (0.4, 0.12, 0.08):  # trimmed fit: objects in the cells (res above the fit) drop out
+            if sel.sum() >= 6 and np.ptp(e_c[sel]) >= 3.0:
+                A = np.stack([np.ones(sel.sum()), e_c[sel]], 1)
+                coef = np.linalg.lstsq(A, res[sel], rcond=None)[0]
+                sel = near & (np.abs(res - coef[0] - coef[1] * e_c) < tol)
+            else:
+                coef = None
+                break
+        if coef is not None:
+            k0 = (1 - c.ground_smooth) * k0 + c.ground_smooth * float(np.clip(coef[1], -0.12, 0.12))
+            c0 = (1 - c.ground_smooth) * c0 + c.ground_smooth * float(np.clip(coef[0], -0.3, 0.3))
+            self.surface = (k0, c0)
+        surface = path.z[j] + c0 + k0 * e
+        ground = np.clip(low[flat], surface - c.ground_tol, surface + c.ground_tol)
         h = w[:, 2] - ground
         ok = (h > c.h_min) & (h < c.h_max)
         s, e, h, self.hits = s[ok], e[ok], h[ok], w[ok]
