@@ -607,8 +607,8 @@ class Driver:
 
 class StateFeedbackDriver(Driver):
     """Shared race driver with state-feedback lateral steering."""
-    k_y = 0.2
-    k_psi = 1.8
+    k_y = 0.6
+    k_psi = 2.3
     k_beta = 0.1
     k_r = 0.45
     k_ff = 1.0
@@ -616,7 +616,7 @@ class StateFeedbackDriver(Driver):
     def _lateral_delta(self, x, y, yaw, vel, v, pts):
         v_scale = min(v / 40.0, 1.0)
         k_y = self.k_y * (1.0 - 0.5 * v_scale)
-        k_psi = self.k_psi * (1.0 - 0.5 * v_scale)
+        k_psi = self.k_psi * (1.0 - 0.2 * v_scale)
         path = self.path
         ref_x, ref_y = pts[0]
         ref_yaw = path.yaw[self.idx]
@@ -647,8 +647,8 @@ class StateFeedbackDriver(Driver):
 class NonlinearStateFeedbackDriver(Driver):
     """Shared race driver with non linear state-feedback lateral steering."""
 
-    k_y = 0.2
-    k_psi = 1.8
+    k_y = 0.6
+    k_psi = 2.3
     k_beta = 0.1
     k_r = 0.45
     k_ff = 1.0
@@ -661,7 +661,7 @@ class NonlinearStateFeedbackDriver(Driver):
 
         v_scale = min(v / 40.0, 1.0)
         k_y = self.k_y * (1.0 - 0.5 * v_scale)
-        k_psi = self.k_psi * (1.0 - 0.5 * v_scale)
+        k_psi = self.k_psi * (1.0 - 0.2 * v_scale)
 
         path = self.path
         ref_x, ref_y = pts[0]
