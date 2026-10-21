@@ -579,15 +579,24 @@ class View:
             prog_m = r.path.s[r.drv.idx] if r.drv else 0.0
             total_m = r.path.s[-1] if r.path else 1.0
 
-            hud_bg = pygame.Surface((min(rect.width - 12, 310), 50), pygame.SRCALPHA)
+            # HUD background box sized to fit nicely at the bottom-left
+            box_w = min(rect.width - 12, 310)
+            box_h = 50
+            hud_bg = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
             hud_bg.fill((0, 0, 0, 145))
-            viewport.blit(hud_bg, (6, 6))
+            
+            # Position box 6 pixels from the left and 6 pixels from the bottom of the cell
+            hud_x = 6
+            hud_y = rect.height - box_h - 6
+            viewport.blit(hud_bg, (hud_x, hud_y))
 
             col = car_color(r.name)
             line1 = f"{r.name}: {status}"
             line2 = f"{v_kmh:4.0f} km/h | {prog_m:4.0f}/{total_m:.0f} m | hits: {len(r.hits)}"
-            viewport.blit(self.font.render(line1, True, col), (12, 10))
-            viewport.blit(self.font.render(line2, True, (235, 235, 235)), (12, 32))
+            
+            # Draw text relative to the bottom-left hud box origin
+            viewport.blit(self.font.render(line1, True, col), (hud_x + 6, hud_y + 4))
+            viewport.blit(self.font.render(line2, True, (235, 235, 235)), (hud_x + 6, hud_y + 26))
 
             border_col = col if i == sel else (55, 55, 55)
             border_w = 3 if i == sel else 1
@@ -600,8 +609,9 @@ class View:
         bar_bg = pygame.Surface((bar_surf.get_width() + 16, 26), pygame.SRCALPHA)
         bar_bg.fill((0, 0, 0, 170))
         bx = (self.w - bar_bg.get_width()) // 2
-        self.display.blit(bar_bg, (bx, self.h - 30))
-        self.display.blit(bar_surf, (bx + 8, self.h - 26))
+        by = (self.h - bar_bg.get_height()) // 2
+        self.display.blit(bar_bg, (bx, by))
+        self.display.blit(bar_surf, (bx + 8, by + 4))
 
         pygame.display.flip()
 
