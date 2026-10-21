@@ -708,10 +708,10 @@ class MPCDriver(Driver):
     q_psi = 0.9
     r_delta = 0.4
     r_rate = 10.0
-    q_v = 0.5          # speed tracking
+    q_v = 1.2          # speed tracking
     r_a = 0.002
     r_da = 0.01        # acceleration change (jerk)
-    q_slack = 5.0      # penalty on exceeding the lateral acceleration limit
+    q_slack = 10.0      # penalty on exceeding the lateral acceleration limit
 
     def __init__(self, *args, **kwargs):
         if ca is None:
@@ -768,7 +768,8 @@ class MPCDriver(Driver):
         self._mpc_solver = ca.nlpsol("mpc", "ipopt", nlp, {
             "ipopt.print_level": 0,
             "print_time": 0,
-            "ipopt.max_iter": 12,
+            "ipopt.max_iter": 40,
+            "ipopt.sb": "yes",
         })
         self._mpc_last = np.zeros(n)
 

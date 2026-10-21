@@ -38,7 +38,7 @@ STALL_RADIUS = 3.0   # m
 SPEEDS = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, float("inf")]
 PARAMS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "params.json")
 RUNS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runs")
-CARS = ["vehicle.tesla.model3", "vehicle.ford.mustang", "vehicle.audi.tt", "vehicle.mercedes.coupe_2020"]
+CARS = ["vehicle.tesla.model3"]
 # Replace entries with different Driver subclasses or compatible driver factories.
 DRIVER_CLASSES = [Driver, StateFeedbackDriver, NonlinearStateFeedbackDriver, MPCDriver]
 
@@ -182,7 +182,7 @@ def sensor_overlays(drv):
         out += [(corners[[i, j]], col, 2, 220) for i, j in BOX_EDGES]
         if math.hypot(*o["v"]) > 0.5:
             t = np.linspace(0.0, PREDICT_T, 7)
-            out.append((np.column_stack([cx + t * o["v"][0], cy + t * o["v"][1], np.full_like(t, cz - ez + 0.2)]),
+            out.append((np.column_stack([cx + t * o["v"][0], cy + t * o["v"][1], np.full_like(t, cz + ez + 0.2)]),
                         col, 1, 220))
     return out
 
@@ -332,46 +332,6 @@ def spawn_racers(world, n, car_ids, slots, path, params, driver_classes=None, dt
     return racers
 
 
-class Video:
-    """Chase-camera recording of a car, encoded straight to mp4 with ffmpeg."""
-
-    def __init__(self, path, world, car, w=640, h=360, fps=5.0):
-        import subprocess
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.path = path
-        self.proc = subprocess.Popen(
-            ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra",
-             "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", "-an", "-c:v", "libx264",
-             "-preset", "veryfast", "-pix_fmt", "yuv420p", path],
-            stdin=subprocess.PIPE)
-        bpl = world.get_blueprint_library()
-        bp = bpl.find("sensor.camera.rgb")
-        bp.set_attribute("image_size_x", str(w))
-        bp.set_attribute("image_size_y", str(h))
-        bp.set_attribute("fov", "88")
-        bp.set_attribute("sensor_tick", str(1.0 / fps))
-        tf = carla.Transform(carla.Location(x=-10.0, z=3.8), carla.Rotation(pitch=-7.0))
-        self.cam = world.spawn_actor(bp, tf, attach_to=car,
-                                     attachment_type=carla.AttachmentType.SpringArmGhost)
-        self.cam.listen(self._on_image)
-
-    def _on_image(self, image):
-        try:
-            self.proc.stdin.write(image.raw_data)  # BGRA, same layout as the sensor
-        except (BrokenPipeError, ValueError):
-            pass
-
-    def close(self):
-        if self.cam is not None and self.cam.is_alive:
-            self.cam.stop()
-            self.cam.destroy()
-        try:
-            self.proc.stdin.close()
-            self.proc.wait(timeout=30)
-        except Exception:
-            pass
-
-
 class View:
     """Pygame window with a chase camera of the selected car and a HUD."""
 
@@ -382,8 +342,10 @@ class View:
         self.display = pygame.display.set_mode((w, h), pygame.HWSURFACE | pygame.DOUBLEBUF)
         pygame.display.set_caption("carla_race")
         self.font = pygame.font.Font(pygame.font.get_default_font(), 16)
-        self.cam, self.frame = None, None  # frame = (surface, world->camera matrix)
-        self.f = w / (2.0 * np.tan(np.radians(90.0) / 2.0))  # focal length for the default 90 deg fov
+        self.cam, self.frame = None, None
+        self.cams = {}
+        self.frames = {}
+        self.f = w / (2.0 * np.tan(np.radians(90.0) / 2.0))
 
     def attach(self, car):
         if self.cam and self.cam.is_alive:
@@ -395,6 +357,28 @@ class View:
         tf = carla.Transform(carla.Location(x=-2.5 * ext.x, z=3.0 * ext.z), carla.Rotation(pitch=-8.0))
         self.cam = self.world.spawn_actor(bp, tf, attach_to=car, attachment_type=carla.AttachmentType.SpringArmGhost)
         self.cam.listen(self._on_image)
+
+    def attach_all(self, racers):
+        bpl = self.world.get_blueprint_library()
+        bp = bpl.find("sensor.camera.rgb")
+        bp.set_attribute("image_size_x", str(self.w // 3))
+        bp.set_attribute("image_size_y", str(self.h // 2))
+        bp.set_attribute("fov", "88")
+        
+        for r in racers:
+            ext = r.car.bounding_box.extent
+            tf = carla.Transform(carla.Location(x=-2.5 * ext.x, z=3.0 * ext.z), carla.Rotation(pitch=-8.0))
+            cam = self.world.spawn_actor(bp, tf, attach_to=r.car, attachment_type=carla.AttachmentType.SpringArmGhost)
+            
+            def make_callback(car_name):
+                def _on_image(image):
+                    a = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
+                    surf = pygame.surfarray.make_surface(a[:, :, 2::-1].swapaxes(0, 1))
+                    self.frames[car_name] = (surf, np.array(image.transform.get_inverse_matrix()))
+                return _on_image
+
+            cam.listen(make_callback(r.name))
+            self.cams[r.name] = cam
 
     def _on_image(self, image):
         a = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
@@ -452,6 +436,41 @@ class View:
             self.radar(*radar)
         pygame.display.flip()
 
+    def draw_grid(self, racers):
+        self.display.fill((0, 0, 0))
+        n = len(racers)
+        cols = 3
+        rows = math.ceil(n / cols)
+        
+        sub_w = self.w // cols
+        sub_h = self.h // rows
+
+        for i, r in enumerate(racers):
+            cx = (i % cols) * sub_w
+            cy = (i // cols) * sub_h
+            
+            viewport = self.display.subsurface(pygame.Rect(cx, cy, sub_w, sub_h))
+            
+            if r.name in self.frames:
+                surf, _ = self.frames[r.name]
+                scaled_surf = pygame.transform.smoothscale(surf, (sub_w, sub_h))
+                viewport.blit(scaled_surf, (0, 0))
+            else:
+                viewport.fill((20, 20, 20))
+
+            driver_name = type(r.drv).__name__ if r.drv else "Manual"
+            status = "MANUAL" if r.manual else driver_name
+            if r.t_finish is not None:
+                status = f"FINISH ({r.t_finish:.1f}s)"
+            elif r.dnf:
+                status = "DNF"
+
+            label = f"{r.name}: {status}"
+            txt_surf = self.font.render(label, True, (255, 255, 255))
+            viewport.blit(txt_surf, (8, 8))
+
+        pygame.display.flip()
+
     def radar(self, drv, color, size=280):
         """Top-down view of the perception of `drv`, heading up, in the bottom-right corner."""
         panel = pygame.Surface((size, size), pygame.SRCALPHA)
@@ -463,7 +482,7 @@ class View:
 
         def px(x, y):  # world -> panel (forward = up, right = right)
             dx, dy = x - x0, y - y0
-            return cx + (-fy * dx + fx * dy) * scale, cy - (fx * dx + fy * dy) * scale
+            return cx + (-fy * dx + fx * dy) * scale, cy - (-fx * dx + fy * dy) * scale
 
         pygame.draw.circle(panel, (90, 90, 90, 255), (int(cx), int(cy)), int(r * scale), 1)
         for frac in (0.25, 0.5, 0.75):
@@ -472,7 +491,7 @@ class View:
         for sp in drv.lidar.cfg.sensors:
             arc = np.radians(np.linspace(sp.yaw - sp.hfov / 2, sp.yaw + sp.hfov / 2, 16))
             poly = [(cx, cy)] + [(cx + math.sin(a) * sp.range * scale, cy - math.cos(a) * sp.range * scale)
-                                 for a in arc]
+                                   for a in arc]
             pygame.draw.polygon(fov, (60, 140, 255, 40), poly)
             pygame.draw.polygon(fov, (60, 140, 255, 110), poly, 1)
         panel.blit(fov, (0, 0))
@@ -480,7 +499,7 @@ class View:
             if len(pts):
                 dx, dy = pts[:, 0] - x0, pts[:, 1] - y0
                 u = (cx + (-fy * dx + fx * dy) * scale).astype(int)
-                v = (cy - (fx * dx + fy * dy) * scale).astype(int)
+                v = (cy - (-fx * dx + fy * dy) * scale).astype(int)
                 inside = (u >= 0) & (u < size) & (v >= 0) & (v < size)
                 for a, b in zip(u[inside], v[inside]):
                     panel.set_at((a, b), col)
@@ -507,6 +526,9 @@ class View:
     def close(self):
         if self.cam and self.cam.is_alive:
             self.cam.destroy()
+        for cam in self.cams.values():
+            if cam and cam.is_alive:
+                cam.destroy()
         pygame.quit()
 
 
@@ -591,12 +613,16 @@ def main():
         world.get_spectator().set_transform(carla.Transform(
             a.location + carla.Location(x=-15 * fwd.x, y=-15 * fwd.y, z=45),
             carla.Rotation(pitch=-55, yaw=a.rotation.yaw)))
+        
         view = View(world, w, h)
         sel, follow, paused, show_lines, world_lines, show_sensors = 0, False, False, True, False, True
         show_nodes = False
+        grid_view = False
         racing_line = np.column_stack([path.xy, path.z + 0.15])
         speed_i = min(range(len(SPEEDS)), key=lambda i: abs(SPEEDS[i] - args.speed))
+        
         view.attach(racers[sel].car)
+        view.attach_all(racers)
 
         t, quit_ = 0.0, False
         while not quit_:
@@ -636,6 +662,8 @@ def main():
                         show_sensors = not show_sensors
                     elif k == pygame.K_a:
                         show_nodes = not show_nodes
+                    elif k == pygame.K_v:
+                        grid_view = not grid_view
 
             if not paused:
                 frame = world.tick()
@@ -654,63 +682,67 @@ def main():
             if follow and cur.car.is_alive:
                 chase_camera(world, cur.car.get_transform())
 
-            overlays = []
-            if show_lines:
-                i0 = cur.drv.idx
-                overlays.append((racing_line[i0:i0 + 250], LINE_GRAY, 1, PATH_ALPHA))
-                for r in racers:
-                    if not r.done and len(r.drv.plan_pts) > 1:
-                        overlays.append((plan_points(r), COLORS.get(r.name, (240, 240, 240)), 2, OVERLAY_ALPHA))
-            if show_sensors:
-                overlays += sensor_overlays(cur.drv)
-            points = []
-            if show_nodes:
-                px, py = cur.drv.pose[:2]
-                near = np.hypot(nodes[:, 0] - px, nodes[:, 1] - py) < NODE_RADIUS
-                for junc, col in NODE_COLORS.items():
-                    points.append((nodes[near & (node_junc == junc)], (*col, 255), 5))
-                if world_lines and not paused:
-                    for p, junc in zip(nodes[near], node_junc[near]):
-                        world.debug.draw_point(carla.Location(*map(float, p)), size=0.08,
-                                               color=carla.Color(*(int(c * WORLD_DIM) for c in NODE_COLORS[junc])),
-                                               life_time=1.5 * DT)
-            if world_lines and not paused:  # server window: short-lived lines, redrawn every tick
-                i0 = cur.drv.idx
-                draw_world_line(world, racing_line[i0:i0 + 200:8], (60, 60, 60), 0.02, 1.5 * DT)
-                for r in racers:
-                    if not r.done and len(r.drv.plan_pts) > 1:
-                        draw_world_line(world, plan_points(r, 6), COLORS.get(r.name, (240, 240, 240)),
-                                        0.03, 1.5 * DT)
-
-            d = cur.drv.dbg or dict(v=0.0, v_t=0.0, idx=cur.drv.idx)
-            sp = SPEEDS[speed_i]
-            mode = d.get("mode", "race")
-            lines = [f"{cur.name} ({cur.car.type_id.split('.', 1)[1]})   [TAB switch]",
-                     f"controller: {type(cur.drv).__name__}",
-                     f"driving: {'MANUAL' + (' (R)' if cur.manual.reverse else '') if cur.manual else 'autonomous'}"
-                     f"{'  reversing out' if mode == 'reverse' else ''}   [M]",
-                     "telemetry: " + ("disabled" if tel is None else
-                                      f"REC segment {tel.seg}   [T stop]" if tel.recording else
-                                      f"off ({tel.seg} segments)   [T record]"),
-                     f"t = {t:6.1f} s    sim speed x{'max' if sp == float('inf') else sp}"
-                     f"{'  PAUSED' if paused else ''}",
-                     f"v = {d['v'] * 3.6:5.0f} km/h   target {d['v_t'] * 3.6:5.0f} km/h",
-                     f"progress {path.s[d['idx']]:5.0f} / {path.s[-1]:.0f} m",
-                     f"est. grip {d.get('a_lat', 0):4.1f} m/s2  slip {abs(d.get('beta', 0)) * 57.3:4.1f} deg",
-                     f"CARLA camera: {'follow car' if follow else 'free'}   [C]",
-                     f"trajectories: window {'on' if show_lines else 'off'} [L]  CARLA {'on' if world_lines else 'off'} [K]",
-                     f"A* nodes: {'on' if show_nodes else 'off'} [A]",
-                     f"sensors: {len(cur.drv.seen)} objects, {len(cur.drv.threats)} threats   "
-                     f"[S {'on' if show_sensors else 'off'}]"]
-            for r in sorted(racers, key=lambda r: -(r.drv.idx if r.t_finish is None else 1e9 - r.t_finish)):
-                st = (f"FINISH {r.t_finish:.1f} s" if r.t_finish is not None else
-                      f"DNF (stuck) {path.s[r.drv.idx]:.0f} m" if r.dnf else f"{path.s[r.drv.idx]:.0f} m")
-                lines.append(f"  {r.name}: {st}   collisions {len(r.hits)}")
-            if show_sensors:
-                view.draw(lines, overlays, (cur.drv, COLORS.get(cur.name, (240, 240, 240))),
-                          [(cur.drv.lidar.hits, (255, 255, 255, 200))] + points)
+            if grid_view:
+                view.draw_grid(racers)
             else:
-                view.draw(lines, overlays, points=points)
+                overlays = []
+                if show_lines:
+                    i0 = cur.drv.idx
+                    overlays.append((racing_line[i0:i0 + 250], LINE_GRAY, 1, PATH_ALPHA))
+                    for r in racers:
+                        if not r.done and len(r.drv.plan_pts) > 1:
+                            overlays.append((plan_points(r), COLORS.get(r.name, (240, 240, 240)), 2, OVERLAY_ALPHA))
+                if show_sensors:
+                    overlays += sensor_overlays(cur.drv)
+                points = []
+                if show_nodes:
+                    px, py = cur.drv.pose[:2]
+                    near = np.hypot(nodes[:, 0] - px, nodes[:, 1] - py) < NODE_RADIUS
+                    for junc, col in NODE_COLORS.items():
+                        points.append((nodes[near & (node_junc == junc)], (*col, 255), 5))
+                    if world_lines and not paused:
+                        for p, junc in zip(nodes[near], node_junc[near]):
+                            world.debug.draw_point(carla.Location(*map(float, p)), size=0.08,
+                                                   color=carla.Color(*(int(c * WORLD_DIM) for c in NODE_COLORS[junc])),
+                                                   life_time=1.5 * DT)
+                if world_lines and not paused:
+                    i0 = cur.drv.idx
+                    draw_world_line(world, racing_line[i0:i0 + 200:8], (60, 60, 60), 0.02, 1.5 * DT)
+                    for r in racers:
+                        if not r.done and len(r.drv.plan_pts) > 1:
+                            draw_world_line(world, plan_points(r, 6), COLORS.get(r.name, (240, 240, 240)),
+                                            0.03, 1.5 * DT)
+
+                d = cur.drv.dbg or dict(v=0.0, v_t=0.0, idx=cur.drv.idx)
+                sp = SPEEDS[speed_i]
+                mode = d.get("mode", "race")
+                lines = [f"{cur.name} ({cur.car.type_id.split('.', 1)[1]})   [TAB switch]",
+                         f"controller: {type(cur.drv).__name__}",
+                         f"driving: {'MANUAL' + (' (R)' if cur.manual.reverse else '') if cur.manual else 'autonomous'}"
+                         f"{'  reversing out' if mode == 'reverse' else ''}   [M]",
+                         "telemetry: " + ("disabled" if tel is None else
+                                          f"REC segment {tel.seg}   [T stop]" if tel.recording else
+                                          f"off ({tel.seg} segments)   [T record]"),
+                         f"t = {t:6.1f} s    sim speed x{'max' if sp == float('inf') else sp}"
+                         f"{'  PAUSED' if paused else ''}",
+                         f"v = {d['v'] * 3.6:5.0f} km/h  target {d['v_t'] * 3.6:5.0f} km/h",
+                         f"progress {path.s[d['idx']]:5.0f} / {path.s[-1]:.0f} m",
+                         f"est. grip {d.get('a_lat', 0):4.1f} m/s2  slip {abs(d.get('beta', 0)) * 57.3:4.1f} deg",
+                         f"CARLA camera: {'follow car' if follow else 'free'}   [C]",
+                         f"trajectories: window {'on' if show_lines else 'off'} [L]  CARLA {'on' if world_lines else 'off'} [K]",
+                         f"A* nodes: {'on' if show_nodes else 'off'} [A]",
+                         f"sensors: {len(cur.drv.seen)} objects, {len(cur.drv.threats)} threats   "
+                         f"[S {'on' if show_sensors else 'off'}]",
+                         f"view mode: Grid View [V toggle]"]
+                for r in sorted(racers, key=lambda r: -(r.drv.idx if r.t_finish is None else 1e9 - r.t_finish)):
+                    st = (f"FINISH {r.t_finish:.1f} s" if r.t_finish is not None else
+                          f"DNF (stuck) {path.s[r.drv.idx]:.0f} m" if r.dnf else f"{path.s[r.drv.idx]:.0f} m")
+                    lines.append(f"  {r.name}: {st}  collisions {len(r.hits)}")
+                if show_sensors:
+                    view.draw(lines, overlays, (cur.drv, COLORS.get(cur.name, (240, 240, 240))),
+                              [(cur.drv.lidar.hits, (255, 255, 255, 200))] + points)
+                else:
+                    view.draw(lines, overlays, points=points)
 
             if all(r.done for r in racers) or t > args.max_time:
                 break
