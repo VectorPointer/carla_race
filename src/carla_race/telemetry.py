@@ -23,7 +23,7 @@ import numpy as np
 
 CAR_COLS = ["seg", "t", "frame", "car", "mode", "s", "x", "y", "z", "yaw", "v", "v_t", "v_ref", "kappa",
             "gap", "v_lead", "offset", "target", "out", "beta", "a_lat", "brk",
-            "throttle", "brake", "steer", "reverse", "hand_brake", "n_tracks", "n_threats", "n_avoided"]
+            "throttle", "brake", "steer", "reverse", "hand_brake", "n_tracks", "n_threats", "n_avoided", "brake_reason"]
 TRACK_COLS = ["seg", "t", "car", "id", "x", "y", "vx", "vy", "ext_s", "ext_e", "top", "ahead", "status"]
 TRUTH_COLS = ["seg", "t", "id", "name", "type", "x", "y", "yaw", "vx", "vy", "ext_x", "ext_y"]
 
@@ -163,7 +163,7 @@ class Telemetry:
                             _num(d.get("target")), _num(d["out"]), _num(d["beta"]), _num(d["a_lat"]),
                             _num(d["brk"]), _num(ctl.throttle if ctl else 0), _num(ctl.brake if ctl else 0),
                             _num(ctl.steer if ctl else 0), int(bool(ctl and ctl.reverse)),
-                            int(bool(ctl and ctl.hand_brake)), len(drv.seen), len(drv.threats), len(drv.avoided)])
+                            int(bool(ctl and ctl.hand_brake)), len(drv.seen), len(drv.threats), len(drv.avoided), d.get("brake_reason", "none")])
         if d["mode"] != pv["mode"]:
             self.event(t, r.name, "mode", mode=d["mode"], prev=pv["mode"], s=_num(drv.path.s[i]))
             pv["mode"] = d["mode"]

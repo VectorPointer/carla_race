@@ -11,6 +11,7 @@ import os
 import sys
 
 import numpy as np
+import networkx as nx
 from scipy.interpolate import CubicSpline, UnivariateSpline
 from scipy.spatial import cKDTree
 
@@ -74,8 +75,18 @@ class Path:
         """Closest path index of many points (N, 2) and whether it lies in the window [lo, hi)."""
         if getattr(self, "_tree", None) is None:
             self._tree = cKDTree(self.xy)
-        _, j = self._tree.query(pts)
-        return j, (j >= lo) & (j < hi)
+        distance, j = self._tree.query(pts)
+        win = (j >= lo) & (j < hi)
+        # A circuit may revisit exactly the same road. The global tree can choose the
+        # other lap and discard real obstacles; prefer an equally close point here.
+        a, b = max(0, lo), min(len(self), hi)
+        if a < b and np.any(~win):
+            local_distance, local_j = cKDTree(self.xy[a:b]).query(pts[~win])
+            replace = local_distance <= distance[~win] + 0.5
+            missed = np.flatnonzero(~win)[replace]
+            j[missed] = a + local_j[replace]
+            win[missed] = True
+        return j, win
 
     def profile(self, v_top, a_lat, a_acc, a_brk, v_end=0.0):
         """Maximum speed profile: v^2|k| <= a_lat, braking a_brk and acceleration a_acc,
@@ -176,25 +187,41 @@ def _min_curvature_offsets(xy, yaw, lo, hi, fix=5):
 
 
 def long_route(world, start_loc, length, rng, min_leg=300.0):
-    """Chain A* legs towards random spawn points until exceeding `length` metres."""
-    grp = GlobalRoutePlanner(world.get_map(), 2.0)
-    spawns = world.get_map().get_spawn_points()
+    """Chain reachable A* legs, adapting destination spacing to compact maps."""
+    world_map = world.get_map()
+    grp = GlobalRoutePlanner(world_map, 2.0)
+    spawns = world_map.get_spawn_points()
     route, total, cur = [], 0.0, start_loc
-    for _ in range(50):
-        far = [p.location for p in spawns if p.location.distance(cur) > min_leg]
-        if not far:
-            break
-        leg = grp.trace_route(cur, rng.choice(far))
-        if len(leg) < 10:
-            continue
-        pts = np.array([[w.transform.location.x, w.transform.location.y] for w, _ in leg])
+    while total < length:
+        destinations = [(p.location.distance(cur), p.location) for p in spawns]
+        farthest = max((distance for distance, _ in destinations), default=0.0)
+        # Town10 can have no spawn even 200 m from a central grid. Prefer longer
+        # legs without requiring a straight-line distance larger than the map.
+        preferred_distance = min(min_leg, farthest * 0.5)
+        preferred = [loc for distance, loc in destinations if distance > max(10.0, preferred_distance)]
+        nearby = [loc for distance, loc in destinations if 10.0 < distance <= preferred_distance]
+        rng.shuffle(preferred)
+        rng.shuffle(nearby)
+        for target in preferred + nearby:
+            try:
+                leg = grp.trace_route(cur, target)
+            except (nx.NetworkXNoPath, nx.NodeNotFound):
+                continue
+            if len(leg) < 10:
+                continue
+            pts = np.array([[w.transform.location.x, w.transform.location.y] for w, _ in leg])
+            leg_length = float(np.hypot(*np.diff(pts, axis=0).T).sum())
+            if leg_length >= 10.0:
+                break
+        else:
+            raise RuntimeError(
+                "No reachable race destination in %s after %.0f / %.0f m; "
+                "checked all spawn points from the current route endpoint"
+                % (world_map.name, total, length)
+            )
         route += leg if not route else leg[1:]
-        total += float(np.hypot(*np.diff(pts, axis=0).T).sum())
+        total += leg_length
         cur = leg[-1][0].transform.location
-        if total >= length:
-            break
-    if not route:
-        raise RuntimeError("A* could not find a route from the start; try another --start")
     return route
 
 

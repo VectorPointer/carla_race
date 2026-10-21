@@ -1,0 +1,8 @@
+# Race runtime for the CARLA 0.9.15 Python 3.7 egg.
+# Reuse the course interpreter's scientific packages when compatible.
+numpy>=1.19.5,<1.22
+scipy>=1.6.0,<1.8
+networkx>=2.5,<2.7
+pygame==2.5.2
+# Required by MPCDriver (the fourth strategy in scripts/race.py).
+casadi==3.6.5

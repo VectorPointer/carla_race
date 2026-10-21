@@ -1,3 +1,6 @@
 #!/usr/bin/env bash
 
+if [[ -n "${CARLA_VENV:-}" && -x "$CARLA_VENV/bin/python" ]]; then
+    exec "$CARLA_VENV/bin/python" "$@"
+fi
 exec "${CARLA_PYTHON:-/opt/liu/poky/2023r/python3.7_linux/bin/python3.7}" "$@"
