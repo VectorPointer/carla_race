@@ -71,18 +71,26 @@ class Path:
         return lo + int(np.argmin(d))
 
     def nearest_many(self, pts, lo, hi):
-        """Closest path index of many points (N, 2) among the window [lo, hi) only, and whether the
-        window holds any path point.
+        """Closest path index of many points (N, 2) within the local window [lo, hi).
 
-        The search must stay in the window: the route often passes twice through the same place (a
-        crossing, or the same road in both directions), and a point nearer to the other pass would be
-        assigned to it and then discarded as outside the window, so obstacles lying on that side
-        of the road (a barrier at +1 m of this pass, +0.3 m of the other) were never seen."""
-        lo, hi = max(int(lo), 0), min(int(hi), len(self))
-        if hi - lo < 2:
-            return np.full(len(pts), max(lo, 0)), np.zeros(len(pts), bool)
-        _, j = cKDTree(self.xy[lo:hi]).query(pts)
-        return j + lo, np.ones(len(pts), bool)
+        Builds a local KD-tree over the active route slice so self-overlapping routes or
+        highway overpasses never match a distant pass of the route.
+        """
+        if len(pts) == 0:
+            return np.empty(0, dtype=int), np.empty(0, dtype=bool)
+        lo_c = max(0, int(lo))
+        hi_c = min(len(self), int(hi))
+        if hi_c <= lo_c:
+            return np.zeros(len(pts), dtype=int), np.zeros(len(pts), dtype=bool)
+        tree = cKDTree(self.xy[lo_c:hi_c])
+        _, j_local = tree.query(pts)
+        j = lo_c + j_local
+        win = np.ones(len(pts), dtype=bool)
+        if lo_c > 0:
+            win &= (j > lo_c)
+        if hi_c < len(self):
+            win &= (j < hi_c - 1)
+        return j, win
 
     def profile(self, v_top, a_lat, a_acc, a_brk, v_end=0.0):
         """Maximum speed profile: v^2|k| <= a_lat, braking a_brk and acceleration a_acc,
@@ -109,12 +117,7 @@ BOUND_SLOPE = 0.12  # max change of the lateral bounds per metre of path (~7 deg
 
 
 def _smooth_bounds(lo, hi, ds, slope=BOUND_SLOPE):
-    """Make the lateral bounds Lipschitz in s by shrinking the room only.
-
-    The road width changes abruptly (merge lanes, junctions). A trajectory that is clipped to such
-    bounds jumps sideways within a metre, a kink the car cannot follow. Bounds that open and close
-    gradually keep every clipped offset line smooth, and never exceed the real road.
-    """
+    """Make the lateral bounds Lipschitz in s by shrinking the room only."""
     lo, hi = lo.copy(), hi.copy()
     m = slope * ds
     for i in range(1, len(lo)):  # forward pass
@@ -132,7 +135,6 @@ def _road_extents(wp, same_dir_only):
         d, w = wp.lane_width / 2, wp
         for _ in range(12):
             same = w.lane_id * wp.lane_id > 0
-            # when crossing into an opposite-direction lane, the route's "left" is its "right"
             nxt = (w.get_left_lane() if (side == "left") == same else w.get_right_lane())
             if nxt is None or nxt.lane_type != carla.LaneType.Driving:
                 break
@@ -145,11 +147,7 @@ def _road_extents(wp, same_dir_only):
 
 
 def _min_curvature_offsets(xy, yaw, lo, hi, fix=5):
-    """Lateral offsets n_i (lo <= n <= hi) that minimize the curvature of the racing line.
-
-    p_i = c_i + n_i u_i is linear in n, so |D2 p|^2 (second difference) is quadratic: a bounded
-    QP solved by an active-set method. The first and last `fix` points stay on the centre line.
-    """
+    """Lateral offsets n_i (lo <= n <= hi) that minimize the curvature of the racing line."""
     N = len(xy)
     u = np.stack([-np.sin(yaw), np.cos(yaw)], axis=1)
     D = np.zeros((N - 2, N))
@@ -214,10 +212,6 @@ def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_l
     """
     if len(route) < 2:
         raise RuntimeError("route too short to plan a racing line")
-    # Reference = middle of the road, from the road edges of every waypoint (each with its own lane
-    # heading). The lane centres of the A* route are not usable as reference: the route changes lane
-    # with sideways jumps of up to several lanes in a few metres, where a polyline through them turns
-    # by up to 90 deg and the lateral bounds measured across it are garbage. The edges do not jump.
     loc = np.array([[wp.transform.location.x, wp.transform.location.y, wp.transform.location.z]
                     for wp, _ in route])
     hdg = np.radians([wp.transform.rotation.yaw for wp, _ in route])
@@ -248,8 +242,6 @@ def plan(world, route, p=None, ds=1.0, margin=1.5, same_dir_only=False, racing_l
     if debug is not None:
         debug.update(reference=xy.copy(), reference_s=center.s.copy(), reference_kappa=center.kappa.copy())
     u = np.stack([-np.sin(center.yaw), np.cos(center.yaw)], axis=1)
-    # bounds from the real edges only: where the smoothed reference runs off a narrowing road the
-    # band does not contain it (forcing it in pulled the line off the road)
     lo = np.sum((left - xy) * u, axis=1) + margin   # left = negative
     hi = np.sum((right - xy) * u, axis=1) - margin
     # CARLA's edges step out or in by a whole lane where lanes appear or end; a min-curvature line

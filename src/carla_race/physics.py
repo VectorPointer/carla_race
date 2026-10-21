@@ -22,13 +22,13 @@ class VehicleLimits:
         self.r = np.mean([w.radius for w in wheels]) / 100.0  # cm -> m
         self.brake_decel = sum(w.max_brake_torque / (w.radius / 100.0) for w in wheels) / pc.mass
         self.max_steer = math.radians(max(w.max_steer_angle for w in wheels))
-        sc = sorted((p.x, p.y) for p in pc.steering_curve)
+        sc = sorted((p.x, p.y) for p in pc.steering_curve) or [(0.0, 1.0)]
         self._sc_v, self._sc_k = np.array([p[0] for p in sc]), np.array([p[1] for p in sc])
 
         # max acceleration at each speed, using the best possible gear
-        tc = sorted((p.x, p.y) for p in pc.torque_curve)
+        tc = sorted((p.x, p.y) for p in pc.torque_curve) or [(0.0, 100.0)]
         rpm_c, trq_c = np.array([p[0] for p in tc]), np.array([p[1] for p in tc])
-        gears = [g.ratio for g in pc.forward_gears] or [1.0]
+        gears = [g.ratio for g in pc.forward_gears if g.ratio > 0] or [1.0]
         ext = vehicle.bounding_box.extent
         area = (2 * ext.y) * (2 * ext.z) * 0.85  # approximate frontal area
         self._v = np.arange(0.0, 120.0, 0.5)
@@ -39,6 +39,7 @@ class VehicleLimits:
             ok = rpm <= pc.max_rpm
             force = np.interp(rpm, rpm_c, trq_c) * g * pc.final_ratio / self.r
             acc = np.where(ok, np.maximum(acc, force / pc.mass), acc)
+        acc = np.where(np.isfinite(acc), acc, 0.0)
         drag = 0.5 * RHO_AIR * pc.drag_coefficient * area * self._v ** 2 / pc.mass
         acc = np.minimum(acc, 1.0 * G) - drag  # traction cap ~1 g
         self._a = acc
@@ -57,4 +58,4 @@ class VehicleLimits:
         return (f"braking {self.brake_decel:.1f} m/s^2, accel (0/20/40 m/s) "
                 f"{self.accel(0.0):.1f}/{self.accel(20.0):.1f}/{self.accel(40.0):.1f} m/s^2, "
                 f"top speed {self.v_top * 3.6:.0f} km/h, max steer {math.degrees(self.max_steer):.0f} deg "
-                f"(x{self.steer_factor(33.3):.2f} a 120 km/h)")
+                f"(x{self.steer_factor(33.3):.2f} @ 120 km/h)")

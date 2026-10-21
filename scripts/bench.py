@@ -112,7 +112,7 @@ def main():
     client, world = connect(map_name=args.map, timeout=180.0)
     settings = world.get_settings()
     settings.synchronous_mode, settings.fixed_delta_seconds = True, args.dt
-    settings.no_rendering_mode = True
+    settings.no_rendering_mode = not bool(args.video)
     world.apply_settings(settings)
     tm = client.get_trafficmanager()
     tm.set_synchronous_mode(True)
@@ -132,7 +132,6 @@ def main():
         if args.path:
             path = Path.from_npz(args.path)  # fast: reuse the route of a previous run
         else:
-            # Plan from the rearmost car actually spawned, so every grid slot is on the route.
             back = rearmost([r.spawn for r in racers], a)
             route = long_route(world, back.location, args.length, rng)
             path = plan(world, route, params)
