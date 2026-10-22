@@ -220,11 +220,10 @@ class GridRecorder:
              "-pix_fmt", "yuv420p", "-preset", "veryfast", "-loglevel", "error", fname],
             stdin=subprocess.PIPE,
         )
-        print(f"Started grid video recording: {fname}")
+        print(f"Started video recording: {fname}")
 
     def capture(self, display_surface):
         if self.proc and self.proc.stdin:
-            # Convert Pygame surface to raw RGB byte array
             frame_bytes = pygame.image.tostring(display_surface, "RGB")
             try:
                 self.proc.stdin.write(frame_bytes)
@@ -236,7 +235,7 @@ class GridRecorder:
             if self.proc.stdin:
                 self.proc.stdin.close()
             self.proc.wait()
-            print("Grid video recording saved.")
+            print("Video recording saved.")
             self.proc = None
 
 
@@ -365,18 +364,19 @@ class View:
     def __init__(self, world, w, h, fullscreen=False):
         pygame.init()
         pygame.font.init()
-        self.world, self.w, self.h = world, w, h
+        self.world = world
         flags = pygame.HWSURFACE | pygame.DOUBLEBUF
         if fullscreen:
             flags |= pygame.FULLSCREEN
         self.display = pygame.display.set_mode((w, h), flags)
+        self.w, self.h = self.display.get_size()
         pygame.display.set_caption("carla_race")
         self.font = pygame.font.Font(pygame.font.get_default_font(), 16)
         self.cam, self._raw_frame = None, None
         self.cams = {}
         self._raw_frames = {}
         self._surf_cache = {}
-        self.f = w / (2.0 * np.tan(np.radians(90.0) / 2.0))
+        self.f = self.w / (2.0 * np.tan(np.radians(90.0) / 2.0))
 
     @staticmethod
     def _grid_dims(n):
@@ -680,6 +680,7 @@ def main():
     ap.add_argument("--res", default="1280x720", help="resolution of the Pygame window")
     ap.add_argument("--fullscreen", action="store_true", help="run Pygame window in 1920x1080 fullscreen")
     ap.add_argument("--grid-record", action="store_true", help="automatically record the multi-view grid video to mp4")
+    ap.add_argument("--single-record", action="store_true", help="automatically record the single-vehicle view video to mp4")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--max-time", type=float, default=900.0)
     ap.add_argument("--telemetry", default=RUNS_DIR, help="directory for the run telemetry")
@@ -710,6 +711,7 @@ def main():
     a = spawns[args.start] if args.start is not None else rng.choice(spawns)
     racers, others, view, tel = [], [], None, None
     grid_recorder = None
+    single_recorder = None
 
     try:
         t_plan = time.time()
@@ -753,17 +755,21 @@ def main():
         sel, follow, paused, show_lines, world_lines, show_sensors = 0, False, False, True, False, True
         show_nodes = False
         
-        # Enable grid view by default if screen recording flag is passed
         grid_view = args.grid_record
         racing_line = np.column_stack([path.xy, path.z + 0.15])
         speed_i = min(range(len(SPEEDS)), key=lambda i: abs(SPEEDS[i] - args.speed))
 
+        # Handle recorders based on flags
+        resolved_w, resolved_h = view.w, view.h
         if grid_view:
             view.set_grid_mode(True, racers, sel)
             grid_filename = os.path.join(args.telemetry, f"grid_race_{int(time.time())}.mp4")
-            grid_recorder = GridRecorder(grid_filename, w=w, h=h, fps=20.0)
+            grid_recorder = GridRecorder(grid_filename, w=resolved_w, h=resolved_h, fps=20.0)
         else:
             view.attach(racers[sel].car)
+            if args.single_record:
+                single_filename = os.path.join(args.telemetry, f"single_race_{int(time.time())}.mp4")
+                single_recorder = GridRecorder(single_filename, w=resolved_w, h=resolved_h, fps=20.0)
 
         t, quit_ = 0.0, False
         while not quit_:
@@ -809,7 +815,10 @@ def main():
                         view.set_grid_mode(grid_view, racers, sel)
                         if grid_view and grid_recorder is None:
                             grid_filename = os.path.join(args.telemetry, f"grid_race_{int(time.time())}.mp4")
-                            grid_recorder = GridRecorder(grid_filename, w=w, h=h, fps=20.0)
+                            grid_recorder = GridRecorder(grid_filename, w=resolved_w, h=resolved_h, fps=20.0)
+                        elif not grid_view and single_recorder is None and args.single_record:
+                            single_filename = os.path.join(args.telemetry, f"single_race_{int(time.time())}.mp4")
+                            single_recorder = GridRecorder(single_filename, w=resolved_w, h=resolved_h, fps=20.0)
 
             if not paused:
                 frame = world.tick()
@@ -896,6 +905,9 @@ def main():
                 else:
                     view.draw(lines, overlays, points=points)
 
+                if single_recorder and not paused:
+                    single_recorder.capture(view.display)
+
             if all(r.done for r in racers) or t > args.max_time:
                 break
             stuck = [r.name for r in racers if r.dnf]
@@ -913,6 +925,8 @@ def main():
     finally:
         if grid_recorder:
             grid_recorder.close()
+        if single_recorder:
+            single_recorder.close()
         out = tel.close(t, racers) if tel else None
         if out:
             print(f"Telemetry: {os.path.abspath(out)} ({tel.seg} segments)")
