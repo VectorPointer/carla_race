@@ -763,8 +763,9 @@ def main():
         resolved_w, resolved_h = view.w, view.h
         if grid_view:
             view.set_grid_mode(True, racers, sel)
-            grid_filename = os.path.join(args.telemetry, f"grid_race_{int(time.time())}.mp4")
-            grid_recorder = GridRecorder(grid_filename, w=resolved_w, h=resolved_h, fps=20.0)
+            if args.grid_record:
+                grid_filename = os.path.join(args.telemetry, f"grid_race_{int(time.time())}.mp4")
+                grid_recorder = GridRecorder(grid_filename, w=resolved_w, h=resolved_h, fps=20.0)
         else:
             view.attach(racers[sel].car)
             if args.single_record:
@@ -813,7 +814,7 @@ def main():
                     elif k == pygame.K_v:
                         grid_view = not grid_view
                         view.set_grid_mode(grid_view, racers, sel)
-                        if grid_view and grid_recorder is None:
+                        if grid_view and grid_recorder is None and args.grid_record:
                             grid_filename = os.path.join(args.telemetry, f"grid_race_{int(time.time())}.mp4")
                             grid_recorder = GridRecorder(grid_filename, w=resolved_w, h=resolved_h, fps=20.0)
                         elif not grid_view and single_recorder is None and args.single_record:
