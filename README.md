@@ -2,6 +2,12 @@
 
 Driving algorithm for a race on a mountain road (CARLA 0.9.15, TSFS12).
 
+[![Four autonomous cars racing in CARLA](docs/clips/fun-race.gif)](docs/clips/fun-race.mp4)
+
+*A montage we made for fun, not a demo of how the project works.
+Click it to watch [the full video](docs/clips/fun-race.mp4) (57 s, with sound).
+It was filmed with the code in the [`fun-race`](https://github.com/VectorPointer/carla_race/tree/fun-race) branch.*
+
 ## Environment
 - CARLA 0.9.15 requires the Python 3.7 egg available in `/courses/tsfs12/CARLA_0.9.15/PythonAPI/carla/dist`.
 - The compatible interpreter is `/opt/liu/poky/2023r/python3.7_linux/bin/python3.7`; its shared library requires `LD_LIBRARY_PATH`.
